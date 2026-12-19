@@ -835,6 +835,24 @@ impl VtSwitcher {
         Ok(())
     }
 
+    /// Re-assert process-controlled VT mode, KD_GRAPHICS and the VT keyboard
+    /// mode. A program that took over the display (Qt's VT handler, for one)
+    /// may have changed any of them.
+    pub fn reassert(&mut self) {
+        let mode = VtMode {
+            mode: VT_PROCESS,
+            waitv: 0,
+            relsig: Signal::SIGUSR2 as libc::c_short,
+            acqsig: Signal::SIGUSR1 as libc::c_short,
+            frsig: 0,
+        };
+        unsafe { libc::ioctl(self.tty_fd, VT_SETMODE, &mode) };
+        if let Err(e) = self.enable_graphics() {
+            warn!("Cannot restore graphics mode and keyboard: {e}");
+        }
+        self.active = true;
+    }
+
     /// Request switch to another VT
     ///
     /// This triggers a VT switch by calling VT_ACTIVATE.
