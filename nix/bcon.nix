@@ -1,7 +1,6 @@
 {
   lib,
   rustPlatform,
-  fetchFromGitHub,
   pkg-config,
   cmake,
   mesa,
@@ -22,7 +21,7 @@
 
 rustPlatform.buildRustPackage rec {
   pname = "bcon";
-  version = "1.10.0";
+  version = "1.11.0";
 
   src = bconSrc;
 
