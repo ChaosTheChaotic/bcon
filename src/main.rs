@@ -3477,8 +3477,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 key_owners.clear();
                                 search_keys.clear();
                                 compose.reset();
-                                ctrl_pressed = false;
-                                shift_pressed = false;
+                                mouse_mods.ctrl = false;
+                                mouse_mods.shift = false;
                                 pointer.cancel(tab_mgr.active_terminal_mut());
                                 let _ = tab_mgr.active_terminal().send_focus_event(false);
                                 match req.accept() {
@@ -3516,7 +3516,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if let Some(h) = handoff_active.as_mut() {
                 let client_gone = h.poll_client();
 
-                tab_mgr.process_all_pty(false);
+                tab_mgr.process_all_pty(false, 0);
 
                 if let Some(ref mut evdev_kb) = evdev_keyboard {
                     pending_input.clear();
@@ -3542,6 +3542,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 modify_other_keys: t.grid.keyboard.modify_other_keys,
                                 kitty_flags: t.grid.keyboard.kitty_flags,
                                 key_action: raw.action,
+                                mods_super: raw.mods_super,
+                                alternate: raw.alternate,
+                                application_keypad: t.grid.modes.application_keypad,
+                                delete_sends_del: t.grid.modes.delete_sends_del,
+                                backarrow_sends_bs: t.grid.modes.backarrow_sends_bs,
+                                linefeed_newline: t.grid.modes.linefeed_newline,
                             };
                             let bytes = input::keysym_to_bytes_with_mods(
                                 sym,
@@ -3584,8 +3590,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     evdev.resume();
                     evdev.reset_transient_input();
                 }
-                ctrl_pressed = false;
-                shift_pressed = false;
+                mouse_mods.ctrl = false;
+                mouse_mods.shift = false;
                 scanout.require_modeset();
                 cursor_restore_pending = true;
                 for tab in tab_mgr.tabs.iter_mut() {
