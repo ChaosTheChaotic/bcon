@@ -22,7 +22,7 @@ layout(location = 0) in vec4 a_pos_size;     // xy = position, zw = size
 layout(location = 1) in vec4 a_uv_pos_size;  // xy = uv position, zw = uv size
 layout(location = 2) in vec4 a_fg_color;
 layout(location = 3) in vec3 a_bg_color;
-layout(location = 4) in float a_lcd_disable; // 1.0 = use grayscale AA
+layout(location = 4) in float a_lcd_disable; // LCD mix or grayscale tone selector
 
 uniform mat4 u_projection;
 uniform sampler2D u_atlas;
@@ -30,7 +30,10 @@ uniform sampler2D u_atlas;
 out vec2 v_uv;
 flat out vec4 v_fg_linear;
 flat out vec3 v_bg_linear;
-out float v_lcd_disable;
+flat out float v_lcd_disable;
+#ifdef GRAYSCALE
+flat out vec4 v_ink;
+#endif
 
 float srgb_to_linear_channel(float c) {
     return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4);
@@ -60,6 +63,27 @@ void main() {
     v_fg_linear = vec4(srgb_to_linear(a_fg_color.rgb), a_fg_color.a);
     v_bg_linear = srgb_to_linear(a_bg_color);
     v_lcd_disable = a_lcd_disable;
+#ifdef GRAYSCALE
+    // On light backgrounds linear blending can desaturate colored edges.
+    // Redistribute the contrast correction between channels. Subtracting
+    // dot(w,d*d)/dot(w,d) makes the change in linear luminance zero.
+    const vec3 w = vec3(0.2126, 0.7152, 0.0722);
+    vec3 d = v_bg_linear - v_fg_linear.rgb;
+    float ink = clamp(dot(w, d), 0.0, 1.0);
+    v_ink = vec4(ink);
+    float chroma = max(max(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b)
+                 - min(min(v_fg_linear.r, v_fg_linear.g), v_fg_linear.b);
+    float paper = min(min(v_bg_linear.r, v_bg_linear.g), v_bg_linear.b);
+    if (ink > 0.5 && paper > 0.6 && chroma > 0.02) {
+        // mean >= ink, so no channel can exceed one. Bound the
+        // reduction even if one ink component is lighter than the paper.
+        float t = smoothstep(0.02, 0.22, chroma) * smoothstep(0.6, 0.95, paper)
+                * smoothstep(0.5, 0.8, ink);
+        float mean = dot(w, d * d) / ink;
+        float floor_delta = min(0.0, min(d.r, min(d.g, d.b)));
+        v_ink.rgb += min(t, ink / (mean - floor_delta)) * (d - vec3(mean));
+    }
+#endif
 }
 "#;
 
@@ -69,7 +93,10 @@ precision highp float;
 in vec2 v_uv;
 flat in vec4 v_fg_linear;
 flat in vec3 v_bg_linear;
-in float v_lcd_disable;
+flat in float v_lcd_disable;
+#ifdef GRAYSCALE
+flat in vec4 v_ink;
+#endif
 
 uniform sampler2D u_atlas;
 uniform float u_gamma;
@@ -93,10 +120,27 @@ vec3 linear_to_srgb(vec3 linear) {
 }
 
 void main() {
+    // A translucent rectangle is composited against the framebuffer.
+    if (v_lcd_disable < 0.0) {
+        frag_color = vec4(linear_to_srgb(v_fg_linear.rgb), v_fg_linear.a);
+        return;
+    }
+    // Geometric masks store linear area coverage even in the LCD atlas.
+    // Blend exactly as a solid texel with its alpha scaled by coverage.
+    vec3 mask = texture(u_atlas, v_uv).rgb;
+    if (v_lcd_disable == 3.0) {
+        if (mask.r == 0.0) discard;
+        float a = mask.r * v_fg_linear.a;
+        vec3 c = mix(v_bg_linear, v_fg_linear.rgb, a);
+        frag_color = vec4(linear_to_srgb(c), u_over_video ? 1.0 : a);
+        return;
+    }
 #ifdef GRAYSCALE
     // R8 has one coverage value. No channel reordering or fringe mixing.
-    float gray = pow(texture(u_atlas, v_uv).r, u_gamma);
-    if (u_contrast != 1.0) {
+    float gray = mask.r;
+    if (gray == 0.0) discard;
+    gray = pow(gray, u_gamma);
+    if (u_contrast != 1.0 && gray < 1.0) {
         gray = clamp((gray - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     }
     if (u_stem_darkening > 0.0) {
@@ -105,7 +149,8 @@ void main() {
     if (gray == 0.0) discard;
     vec3 coverage = vec3(gray);
 #else
-    vec3 coverage = texture(u_atlas, v_uv).rgb;
+    vec3 coverage = mask;
+    if (all(equal(coverage, vec3(0.0)))) discard;
 
     if (u_subpixel_bgr == 1) {
         coverage = coverage.bgr;
@@ -118,7 +163,7 @@ void main() {
 
     coverage = pow(coverage, vec3(u_gamma));
 
-    if (u_contrast != 1.0) {
+    if (u_contrast != 1.0 && any(lessThan(coverage, vec3(1.0)))) {
         coverage = clamp((coverage - 0.5) * u_contrast + 0.5, 0.0, 1.0);
     }
 
@@ -133,12 +178,12 @@ void main() {
     if (peak == 0.0) discard;
 #endif
 
+#ifndef GRAYSCALE
     // On light backgrounds, peak coverage widens verticals without
     // helping thin horizontal strokes. Use the mean for dark ink and
     // keep peak suppression for light text on dark or colored cells.
     float dark_ink = clamp(dot(v_bg_linear - v_fg_linear.rgb,
                                vec3(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-#ifndef GRAYSCALE
     float gray = mix(peak, dot(coverage, vec3(1.0 / 3.0)), dark_ink);
     coverage = mix(coverage, vec3(gray), v_lcd_disable);
 #endif
@@ -146,12 +191,28 @@ void main() {
     // Compensate for the loss of apparent weight in linear-light blending.
     // Favor weak samples split across rows. The curve is monotone, fixes
     // zero and one, and does not depend on the zoom level.
+#ifdef GRAYSCALE
+    // Match the edge contrast of light ink on the default dark console.
+    // Toward pure black, keep the same fraction of the sRGB contrast
+    // range. Fade the correction out by linear RGB 0.025 (sRGB 44/255).
+    float k = 2.4 - 1.65 * gray;
+    if (v_lcd_disable == 2.0) {
+        float brightest = max(v_fg_linear.r, max(v_fg_linear.g, v_fg_linear.b));
+        float black = max(0.0, 1.0 - 40.0 * brightest);
+        black *= black;
+        k = (6.25 + 1.25 * black) / (1.0 + 7.5 * gray) + (0.1875 - 0.0875 * black);
+    }
+    vec4 adjusted = vec4(gray) + v_ink * gray * (1.0 - gray) * k;
+    coverage = adjusted.rgb;
+    float alpha = adjusted.a * v_fg_linear.a;
+#else
     coverage += dark_ink * coverage * (1.0 - coverage) * (2.4 - 1.65 * coverage);
+    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
+#endif
 
     vec3 blended_linear = mix(v_bg_linear, v_fg_linear.rgb, coverage * v_fg_linear.a);
     vec3 blended_srgb = linear_to_srgb(blended_linear);
 
-    float alpha = max(max(coverage.r, coverage.g), coverage.b) * v_fg_linear.a;
     // With blending off the RGB already includes the entire background.
     frag_color = vec4(blended_srgb, u_over_video ? 1.0 : alpha);
 }
@@ -172,14 +233,16 @@ pub struct LcdShaderInstanced {
 
 impl LcdShaderInstanced {
     pub fn new(gl: &glow::Context, mode: crate::font::freetype::LcdMode) -> Result<Self> {
-        let grayscale;
-        let fragment = if mode == crate::font::freetype::LcdMode::Grayscale {
-            grayscale = LCD_FRAGMENT_SHADER.replacen("\n", "\n#define GRAYSCALE\n", 1);
-            &grayscale
+        let (vs, fs);
+        let (vertex, fragment) = if mode == crate::font::freetype::LcdMode::Grayscale {
+            let gray = |shader: &str| shader.replacen("\n", "\n#define GRAYSCALE\n", 1);
+            vs = gray(LCD_VERTEX_SHADER);
+            fs = gray(LCD_FRAGMENT_SHADER);
+            (vs.as_str(), fs.as_str())
         } else {
-            LCD_FRAGMENT_SHADER
+            (LCD_VERTEX_SHADER, LCD_FRAGMENT_SHADER)
         };
-        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], LCD_VERTEX_SHADER, fragment)?;
+        let program = super::shader::compile_program(gl, ["lcd_vs", "lcd_fs", "lcd_link"], vertex, fragment)?;
         let cleanup = super::program_cleanup(gl, program);
 
         let u_projection = unsafe {
@@ -283,6 +346,11 @@ impl LcdShaderInstanced {
 
 use super::MAX_TEXT_QUADS;
 
+// R8 has no LCD channels to mix. Reserve 2.0 for its contrast curve,
+// outside the LCD mix range and the negative rectangle sentinel.
+const CURVE_TONE: f32 = 2.0;
+const CELL_MASK: f32 = 3.0;
+
 // Logical atlas positions are integer texels or a half-texel sample
 // for solid rectangles. Keep geometry and colors at full precision.
 #[repr(C)]
@@ -295,6 +363,9 @@ struct Instance {
     lcd_disable: f32,
 }
 const _: () = assert!(std::mem::size_of::<Instance>() == 56);
+
+// SAFETY: repr(C) and the size check above account for all 56 bytes of numeric fields.
+unsafe impl super::GpuBytes for Instance {}
 
 type InstanceBuffer = (glow::VertexArray, glow::Buffer);
 
@@ -314,6 +385,7 @@ pub struct LcdTextRendererInstanced {
     buffers: Vec<InstanceBuffer>,
     next_buffer: Cell<usize>,
     instances: Vec<Instance>,
+    has_translucent_rect: bool,
     background_pixels: Vec<[u8; 4]>,
     background_copy: Option<(glow::Texture, glow::Framebuffer)>,
     copy_disabled: bool,
@@ -351,6 +423,7 @@ impl LcdTextRendererInstanced {
             buffers,
             next_buffer: Cell::new(0),
             instances: Vec::new(),
+            has_translucent_rect: false,
             background_pixels: Vec::new(),
             background_copy: None,
             // Only llvmpipe showed a consistent win over instancing.
@@ -419,7 +492,7 @@ impl LcdTextRendererInstanced {
     }
 
     pub fn set_gamma(&mut self, gamma: f32) {
-        self.gamma = gamma;
+        self.gamma = if gamma.is_finite() && gamma > 0. { gamma } else { 1. };
     }
 
     pub fn set_stem_darkening(&mut self, strength: f32) {
@@ -427,7 +500,7 @@ impl LcdTextRendererInstanced {
     }
 
     pub fn set_contrast(&mut self, contrast: f32) {
-        self.contrast = contrast;
+        self.contrast = if contrast.is_finite() { contrast } else { 1. };
     }
 
     pub fn set_fringe_reduction(&mut self, reduction: f32) {
@@ -436,6 +509,12 @@ impl LcdTextRendererInstanced {
 
     pub fn begin(&mut self) {
         self.instances.clear();
+        self.has_translucent_rect = false;
+    }
+
+    /// Whether anything added since `start` lies outside these pixel rows.
+    pub(crate) fn leaves_row(&self, start: usize, top: f32, bottom: f32) -> bool {
+        self.instances[start..].iter().any(|i| i.rect[1] < top || i.rect[1] + i.rect[3] > bottom)
     }
 
     pub(crate) fn instance_count(&self) -> usize {
@@ -455,7 +534,7 @@ impl LcdTextRendererInstanced {
             glyph.rect[0] = x.round();
             let rounded_w = (x + scaled_w).round() - glyph.rect[0];
             glyph.rect[2] = if glyph.rect[2] > 0.0 { rounded_w.max(1.0) } else { 0.0 };
-            glyph.lcd_disable = 1.0;
+            glyph.lcd_disable = glyph.lcd_disable.max(1.0);
         }
     }
 
@@ -493,10 +572,15 @@ impl LcdTextRendererInstanced {
         let end = left + part.rect[2];
         let first = (((left - origin) / cell_w).floor() as usize).min(cols - 1);
         let last = ((((end - 1.0) - origin) / cell_w).floor() as usize).min(cols - 1);
-        (part.bg, part.lcd_disable) = background(first);
+        let curved = part.lcd_disable == CURVE_TONE;
+        let mut colors = |col| {
+            let (bg, mix) = background(col);
+            (bg, if curved { CURVE_TONE } else { mix })
+        };
+        (part.bg, part.lcd_disable) = colors(first);
         self.instances[start] = part;
         for col in first + 1..=last {
-            let (bg, mix) = background(col);
+            let (bg, mix) = colors(col);
             if bg == part.bg && mix == part.lcd_disable {
                 continue;
             }
@@ -732,7 +816,7 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable,
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
     }
 
@@ -759,8 +843,30 @@ impl LcdTextRendererInstanced {
             atlas: glyph.atlas,
             fg,
             bg,
-            lcd_disable,
+            lcd_disable: if glyph.curve_tone { CURVE_TONE } else { lcd_disable },
         });
+    }
+
+    /// Use the same analytic coverage under a block cursor and in the row.
+    pub(crate) fn push_cell_mask(
+        &mut self, shape: crate::drawing::cell_mask::Shape, [x, y, w, h]: [f32; 4],
+        fg: [f32; 4], bg: [f32; 3], atlas: &mut LcdGlyphAtlas,
+    ) {
+        let (w, h) = (w as u32, h as u32);
+        if let Some(glyph) = atlas.cell_mask(shape, w, h) {
+            self.push_glyph_with_info(&glyph, x, y, fg, bg, CELL_MASK);
+            return;
+        }
+        // Preserve this frame even when the atlas needs recycling.
+        for py in 0..h {
+            for px in 0..w {
+                let a = shape.coverage(w, h, px, py);
+                if a > 0. {
+                    let ink = [fg[0], fg[1], fg[2], fg[3] * a];
+                    self.push_rect_with_bg(x + px as f32, y + py as f32, 1., 1., ink, bg, atlas);
+                }
+            }
+        }
     }
 
     /// Add rectangle (using default background)
@@ -773,7 +879,14 @@ impl LcdTextRendererInstanced {
         color: [f32; 4],
         atlas: &LcdGlyphAtlas,
     ) {
+        if color[3] <= 0. { return; }
         self.push_rect_with_bg(x, y, w, h, color, self.default_bg, atlas);
+        if color[3] < 1. {
+            // Explicit push_rect_with_bg calls use analytic coverage over
+            // a known background and must stay on the normal LCD path.
+            self.has_translucent_rect = true;
+            self.instances.last_mut().unwrap().lcd_disable = -1.;
+        }
     }
 
     /// Add rectangle with specific background
@@ -962,15 +1075,28 @@ impl LcdTextRendererInstanced {
                 self.uniforms.set(Some(uniforms));
             }
 
-            for batch in self.instances.chunks(MAX_TEXT_QUADS) {
-                let slot = self.next_buffer.get();
-                let (vao, vbo) = self.buffers[slot];
-                self.next_buffer.set((slot + 1) % self.buffers.len());
-                gl.bind_vertex_array(Some(vao));
-                gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
-                // Fresh storage each upload: the previous draw may still read the old one.
-                gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
-                gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
+            let draw = |instances: &[Instance]| {
+                for batch in instances.chunks(MAX_TEXT_QUADS) {
+                    let slot = self.next_buffer.get();
+                    let (vao, vbo) = self.buffers[slot];
+                    self.next_buffer.set((slot + 1) % self.buffers.len());
+                    gl.bind_vertex_array(Some(vao));
+                    gl.bind_buffer(glow::ARRAY_BUFFER, Some(vbo));
+                    // Fresh storage each upload: the previous draw may still read the old one.
+                    gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytemuck_cast_slice(batch), glow::STREAM_DRAW);
+                    gl.draw_arrays_instanced(glow::TRIANGLE_STRIP, 0, 4, batch.len() as i32);
+                }
+            };
+            if self.has_translucent_rect {
+                gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA,
+                    glow::ONE, glow::ONE_MINUS_SRC_ALPHA);
+                for run in self.instances.chunk_by(|a, b| (a.lcd_disable < 0.) == (b.lcd_disable < 0.)) {
+                    if run[0].lcd_disable < 0. { gl.enable(glow::BLEND); }
+                    else { gl.disable(glow::BLEND); }
+                    draw(run);
+                }
+            } else {
+                draw(&self.instances);
             }
 
             gl.bind_vertex_array(None);

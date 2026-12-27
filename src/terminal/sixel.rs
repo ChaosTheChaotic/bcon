@@ -30,6 +30,7 @@
 //! - Sixel format: <https://en.wikipedia.org/wiki/Sixel>
 
 use log::{trace, warn};
+use std::collections::HashMap;
 
 /// Maximum image dimension (16384 pixels - supports 8K and beyond)
 const MAX_IMAGE_DIMENSION: u32 = 16384;
@@ -104,11 +105,21 @@ enum State {
 ///
 /// Receives data in streaming fashion, generates SixelImage via finish() at the end.
 pub struct SixelDecoder {
-    /// Opaque RGBA registers followed by one transparent entry
+    /// Opaque RGBA registers, one transparent entry, then the colors of
+    /// registers redefined after painting
     palette: Vec<[u8; 4]>,
-    /// Currently selected color register
+    /// Palette entry each register paints with
+    entries: Vec<u16>,
+    /// Registers that have painted a pixel
+    used: Vec<bool>,
+    /// Entries added past HOLE, by color
+    added: HashMap<[u8; 4], u16>,
+    /// Currently selected color register and its palette entry
+    register: u16,
     current_color: u16,
-    /// Pixel buffer (color registers; HOLE = unpainted)
+    /// Whether the selected register painted since it was selected
+    drew: bool,
+    /// Pixel buffer (palette entries; HOLE = unpainted)
     pixels: Vec<u16>,
     /// Allocated buffer width
     width: u32,
@@ -121,6 +132,8 @@ pub struct SixelDecoder {
     /// Widest width requested from `ensure_size`. The buffer may be padded
     /// beyond it, but never narrowed below it.
     used_w: u32,
+    /// An oversized image has been reported
+    warned: bool,
     /// Buffer reallocations that copied existing pixels
     #[cfg(test)]
     reallocs: u32,
@@ -168,13 +181,19 @@ impl SixelDecoder {
         let palette = shared.map_or_else(|| Registers::default().0, |r| r.0.clone());
         Self {
             palette,
+            entries: (0..HOLE).collect(),
+            used: vec![false; COLOR_REGISTERS],
+            added: HashMap::new(),
+            register: 0,
             current_color: 0,
+            drew: false,
             pixels: Vec::new(),
             width: 0,
             height: 0,
             painted_w: 0,
             painted_h: 0,
             used_w: 0,
+            warned: false,
             #[cfg(test)]
             reallocs: 0,
             x: 0,
@@ -279,12 +298,10 @@ impl SixelDecoder {
                 let count: u32 = decimal(&self.param_buf);
                 self.rle_count = Some(count.clamp(1, MAX_IMAGE_DIMENSION));
                 self.state = State::Normal;
-                // Draw immediately if terminator is Sixel data
-                if (0x3F..=0x7E).contains(&byte) {
-                    self.handle_normal(byte);
-                } else {
+                if !(0x3F..=0x7E).contains(&byte) {
                     self.rle_count = None;
                 }
+                self.handle_normal(byte);
             }
         }
     }
@@ -315,7 +332,9 @@ impl SixelDecoder {
         let register = decimal(register);
         // DEC terminals wrap register indices.
         let color_idx = (register as usize % COLOR_REGISTERS) as u16;
-        self.current_color = color_idx;
+        self.used[self.register as usize] |= std::mem::take(&mut self.drew);
+        self.register = color_idx;
+        self.current_color = self.entries[color_idx as usize];
         let Some(params) = params else { return };
         let mut values = params.split(';').map(decimal);
         if let (Some(pu), Some(px), Some(py), Some(pz)) =
@@ -331,9 +350,32 @@ impl SixelDecoder {
                 ),
                 _ => return,
             };
-            self.palette[color_idx as usize] = [rgb.0, rgb.1, rgb.2, 255];
+            self.define(color_idx, [rgb.0, rgb.1, rgb.2, 255]);
             trace!("Sixel: color definition #{} = {:?}", color_idx, rgb);
         }
+    }
+
+    /// Set a register. Pixels it already painted keep their color: high
+    /// color encoders (img2sixel -I) reuse the registers in every band.
+    fn define(&mut self, register: u16, color: [u8; 4]) {
+        let entry = &mut self.entries[register as usize];
+        if self.palette[*entry as usize] == color {
+            return;
+        }
+        if *entry != register || self.used[register as usize] {
+            let next = self.palette.len();
+            if let Some(&shared) = self.added.get(&color) {
+                *entry = shared;
+            } else if next <= u16::MAX as usize {
+                self.palette.push(color);
+                self.added.insert(color, next as u16);
+                *entry = next as u16;
+            }
+            // More than 64511 added colors: keep the previous one.
+        } else {
+            self.palette[register as usize] = color;
+        }
+        self.current_color = *entry;
     }
 
     /// Parse raster attributes; omitted or zero aspect values count as 1.
@@ -383,6 +425,7 @@ impl SixelDecoder {
             self.x += count;
             return;
         }
+        self.drew = true;
         let max_x = self.x + count;
         // Single ensure_size for the entire run
         self.ensure_size(max_x, py_base + 6);
@@ -444,10 +487,10 @@ impl SixelDecoder {
         let max_w = (max_pixels / target_h.max(1) as usize)
             .min(MAX_IMAGE_DIMENSION as usize) as u32;
         if needed_w > max_w {
-            warn!(
-                "Sixel: image size {}x{} exceeds buffer limit, ignoring",
-                needed_w, target_h
-            );
+            // Every further sixel column of the image ends up here.
+            if !std::mem::replace(&mut self.warned, true) {
+                warn!("Sixel: image size {needed_w}x{target_h} exceeds buffer limit, ignoring");
+            }
             return;
         }
         let padded = if new_w > self.width { self.width.saturating_mul(2) } else { self.width };
@@ -494,9 +537,13 @@ impl SixelDecoder {
         if self.state == State::Color {
             self.parse_color_command();
         }
+        if self.state == State::RasterAttr { self.parse_raster_attr(); }
+        if !self.started { self.start(); }
         let image = self.render(id);
         if let Some(registers) = shared {
-            registers.0 = self.palette;
+            for (color, &entry) in registers.0.iter_mut().zip(&self.entries) {
+                *color = self.palette[entry as usize];
+            }
         }
         image
     }
@@ -531,8 +578,7 @@ impl SixelDecoder {
             }
         };
 
-        // Register indices wrap below HOLE. Its extra transparent entry
-        // lets us expand a row directly into packed RGBA pixels.
+        // The transparent entry at HOLE lets us expand a row directly into packed RGBA pixels.
         let rgba = |idx: u16| self.palette[idx as usize];
         let mut data = Vec::with_capacity(rgba_size / 4);
         for row in 0..src_h {
@@ -562,21 +608,26 @@ impl SixelDecoder {
     }
 }
 
-/// Reduce a pixel aspect ratio (vertical:horizontal) the way xterm does:
-/// by their gcd, limited to 10:1 either way, and to single digits.
+/// Reduce a pixel aspect ratio (vertical:horizontal) to factors of at most ten.
 fn reduce_aspect(vertical: u32, horizontal: u32) -> (u32, u32) {
     fn gcd(a: u32, b: u32) -> u32 {
         if b == 0 { a } else { gcd(b, a % b) }
     }
     let g = gcd(vertical, horizontal).max(1);
     let (mut v, mut h) = (vertical / g, horizontal / g);
-    v = v.min(h.saturating_mul(10));
-    h = h.min(v.saturating_mul(10));
-    while v >= 10 && h >= 10 {
-        v /= 10;
-        h /= 10;
+    if v.max(h) <= 10 { return (v.max(1), h.max(1)); }
+    // Scale both axes together. Choose the closest representable ratio.
+    let target = v as f64 / h.max(1) as f64;
+    let mut error = f64::INFINITY;
+    for den in 1..=10 {
+        let num = (target * den as f64).round().clamp(1., 10.) as u32;
+        let delta = (target - num as f64 / den as f64).abs();
+        if delta < error {
+            (v, h) = (num, den);
+            error = delta;
+        }
     }
-    (v.clamp(1, 10), h.clamp(1, 10))
+    (v, h)
 }
 
 impl Default for SixelDecoder {
@@ -637,6 +688,23 @@ mod tests {
     }
 
     #[test]
+    fn incomplete_repeat_preserves_the_next_command() {
+        assert_eq!(decode(&[], b"!5-@").height, 7);
+        assert_eq!(decode(&[], b"!5#1@").data, decode(&[], b"#1@").data);
+        assert_eq!(reduce_aspect(100, 9), (10, 1));
+        assert_eq!(reduce_aspect(9, 100), (1, 10));
+    }
+
+    #[test]
+    fn declared_empty_raster_obeys_background_mode() {
+        for (mode, alpha) in [(0, 255), (1, 0), (2, 255)] {
+            let image = decode(&[0, mode], b"\"1;1;2;3");
+            assert_eq!((image.width, image.height), (2, 3));
+            assert!(image.data.chunks_exact(4).all(|p| p[3] == alpha));
+        }
+    }
+
+    #[test]
     fn test_simple_sixel() {
         let mut decoder = SixelDecoder::new();
         // 1x6 red vertical line
@@ -665,8 +733,7 @@ mod tests {
 
     #[test]
     fn last_register_and_wrapped_zero_leave_holes_transparent() {
-        // Redefining the last register must recolor earlier pixels too.
-        let img = decode(&[0, 1], b"#1023@?#1024;2;0;100;0@#1023;2;100;0;0@");
+        let img = decode(&[0, 1], b"#1023;2;100;0;0@?#1024;2;0;100;0@#1023@");
         assert_eq!(img.data, [
             255, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 0, 0, 255,
         ]);
@@ -687,6 +754,45 @@ mod tests {
                 assert_eq!((a.width, a.height), (b.width, b.height));
                 assert_eq!(a.data, b.data, "pattern={pattern} count={count}");
             }
+        }
+    }
+
+    #[test]
+    fn redefined_registers_keep_painted_pixels() {
+        // img2sixel -I: every pass defines and paints the same registers.
+        let mut shared = Registers::default();
+        let mut decoder = SixelDecoder::with_registers(&[0, 1], Some(&shared));
+        for &b in b"#0;2;100;0;0@#1;2;0;100;0@#0;2;0;0;100@#1;2;100;0;0@#0;2;0;100;0@#1@" {
+            decoder.push(b);
+        }
+        let image = decoder.finish_with_registers(1, Some(&mut shared)).unwrap();
+        let (r, g, b) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]);
+        assert_eq!(image.data, [r, g, b, r, g, r].concat());
+        assert_eq!(shared.0.len(), COLOR_REGISTERS + 1);
+        assert_eq!((shared.0[0], shared.0[1], shared.0[HOLE as usize]), (g, r, [0; 4]));
+        // A background register defined after the first sixel still applies.
+        let img = decode(&[], b"\"1;1;2;1#1;2;100;0;0@#0;2;0;0;100");
+        assert_eq!(img.data, [r, b].concat());
+    }
+
+    #[test]
+    fn high_color_bands_match_the_source_pixels() {
+        // More distinct colors than registers, 255 at a time.
+        let mut data = Vec::new();
+        let mut expected = Vec::new();
+        for band in 0..20u32 {
+            for reg in 0..255u32 {
+                let (r, g, b) = (reg % 101, band * 5, reg / 101 * 30);
+                data.extend_from_slice(format!("#{reg};2;{r};{g};{b}@").as_bytes());
+                expected.extend([percent_channel(r), percent_channel(g), percent_channel(b), 255]);
+            }
+            data.push(b'-');
+        }
+        let image = decode(&[0, 1], &data);
+        assert_eq!((image.width, image.height), (255, 115));
+        for (band, row) in expected.chunks_exact(255 * 4).enumerate() {
+            let start = band * 6 * 255 * 4;
+            assert_eq!(&image.data[start..start + row.len()], row, "band {band}");
         }
     }
 

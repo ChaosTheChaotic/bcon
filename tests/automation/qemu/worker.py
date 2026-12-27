@@ -44,7 +44,7 @@ def run(case, *, check_removal=False):
     if case in ("input", "vt"):
         display("\033[48;2;17;153;221m" + " " * 20 + "\033[0m\r\n")
         display("bcon input > ")
-    elif case in ("paste-bytes", "paste-confirm", "drag-history", "kitty-pad"):
+    elif case in ("paste-bytes", "paste-confirm", "drag-history", "copy-history", "kitty-pad"):
         import select
         previous = termios.tcgetattr(0)
         try:
@@ -52,7 +52,9 @@ def run(case, *, check_removal=False):
             if case in ("paste-bytes", "paste-confirm"):
                 data = base64.b64encode(b"a\r\nb\nc\rd\x03\x1b\x7fZ").decode()
                 display(f"\033]52;c;{data}\aPlain")
-            elif case == "drag-history":
+            elif case in ("drag-history", "copy-history"):
+                if case == "copy-history":
+                    display("\033[3J")
                 display("\033[?2004h" + "\r\n".join(f"row{i:03}" for i in range(90)))
             else:
                 display("\033[>11ukeypad")
@@ -72,10 +74,12 @@ def run(case, *, check_removal=False):
                 # preceding paste can still be held when this PTY enables flags.
                 _, sentinel, data = data.partition(b"\033[113;1:3u")
                 assert sentinel, data
-            if case == "drag-history":
-                # Release must copy more than one viewport of consecutive rows.
+            if case in ("drag-history", "copy-history"):
+                # Both shortcuts and pointer release must copy more than one viewport of consecutive rows.
                 assert data.startswith(b"\033[200~") and data.endswith(b"\033[201~"), data
                 rows = data[6:-6].splitlines()
+                if case == "copy-history":
+                    assert len(rows) == 90, rows
                 assert len(rows) > 37 and rows[-1] == b"row089", rows
                 assert rows == [f"row{i:03}".encode() for i in range(90 - len(rows), 90)], rows
                 data = b"ok"
@@ -390,6 +394,11 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
         Path(case + ".ready").touch()
         while not Path("move-cursor").exists():
             time.sleep(.05)
+        cols = os.get_terminal_size().columns
+        Path("wide-columns").write_text(str(cols))
+        display(f"\033[1;{cols-1}H本")
+        while not Path("leave-margin").exists():
+            time.sleep(.05)
         display("\033[1;9H")
         input()
         # Keep the steady block for later captures. DECSCUSR 0 would
@@ -430,7 +439,6 @@ PS1="$(printf 'bcon shell > \033]133;B\007')"
     elif case == "mouse":
         display("dragtext here       \033[8mX\033[0m 日Z\r\nPaste > ")
     elif case == "split-load":
-        Path("split-active").touch()
         display("leftpane > ")
     elif case == "ime-bottom":
         display("\033[37;99H")
@@ -621,8 +629,7 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["receiver"]:
         run("receiver")
         sys.exit(0)
-    if Path("split-active").exists():
-        Path("split-active").unlink()
+    if sys.argv[1:] == ["load"]:
         try:
             deadline = time.monotonic() + 30
             while time.monotonic() < deadline:
@@ -634,6 +641,10 @@ if __name__ == "__main__":
             sys.exit(0)
         sys.exit("Missing Ctrl+C in the busy pane")
     os.environ["SHELL"] = "/bin/bash"
+    # bcon launches this same shell for every rootless pane. Only the
+    # original pane should consume requests from the host.
+    if Path("calibrated").exists():
+        os.execl("/bin/bash", "bash")
     alphabet = "".join(map(chr, range(33, 127)))
     display(f"\033[2J\033[H{alphabet}\r\n\033[1m{alphabet}\033[0m\r\n日本語にほんご\r\n")
     while not Path("calibrated").exists():

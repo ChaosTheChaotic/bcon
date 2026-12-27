@@ -22,7 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 CACHE = ROOT / "work/qemu"
 EDITORS = ("nvim", "lazyvim", "emacs", "doom")
-CASES = ("input", "key-modes", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
+CASES = ("input", "key-modes", "kitty-state", "kitty-keys", "kitty-pad", "paste-bytes", "drag-history", "copy-history", "vt", "geometry", "wide-cursor", "row-damage", "history", "mouse", "wheel", "touchpad", "events", "split-drag", "word-search", "path-paste", "sized-text", "url-copy", "clipboard", "alternate", "sixel", "kitty", "kitty-shm", "planes", "link", "eza-link",
          "unicode", "ime", "ime-search", "ime-edge", "ime-bottom", "split-load", "ime-flag", "tmux-panes", "fetch-logo", "tmux", "nvim52", "bash", "zsh", *EDITORS, *OUTPUT, *TUI)
 
 
@@ -136,7 +136,7 @@ class Guest:
     def enable_kitty_shm(self):
         """Compatibility hook for casty's runner. Shared memory works by default."""
 
-    def upload(self, *, installed=False, release=False):
+    def upload(self, *, installed=False, release=False, calibrate=True):
         if not installed:
             profile = "release" if release else "debug"
             subprocess.run(["strip", "-o", self.tmp / "bcon", ROOT / "target" / profile / "bcon"], check=True)
@@ -158,7 +158,9 @@ class Guest:
         archive = subprocess.check_output(["tar", "cf", "-", *files], cwd=self.tmp)
         self.shell("tar xf - && bash start.sh" + (" installed" if installed else ""), archive)
         self.ready("alphabet")
-        self.font = Font(Image.open(self.artifacts / "alphabet.png"))
+        # The screen reader assumes the pinned font and its 10x20 grid.
+        if calibrate:
+            self.font = Font(Image.open(self.artifacts / "alphabet.png"))
         self.shell("touch calibrated")
         self.expect("boot", lambda im: has_color(im.crop((0, 0, 200, 28)), (53, 184, 104), 1000))
         self.pid = self.shell("cat bcon.pid").strip()
@@ -238,7 +240,9 @@ class Guest:
         self.keys("ctrl+x 1 alt+shift+comma" if emacs else "shift+semicolon o n l y ret g g")
         self.expect(name+"-top", lambda im: self.font.find(im, "日本語", range(3))
                     and not self.font.find(im, "target"))
-        edit = "a b c" if emacs else "i a b c esc"
+        # Park Vim's block cursor on the space before the Japanese text.
+        # Reverse video changes the thin strokes of the final inserted c.
+        edit = "a b c" if emacs else "i a b c esc w h"
         self.keys(edit)
         self.words(name+"-edit", "abcoriginal", "日本語")
         self.keys("ctrl+slash" if emacs else "u")
@@ -248,8 +252,9 @@ class Guest:
             self.key("i")
         self.keys("a b c")
         self.words(name+"-reedit", "abc", "riginal")
-        x, y = self.font.find(self.frame(name+"-insert"), "riginal", range(3))
-        self.compose(name, (x-1, y))
+        # LazyVim can insert completion preview text after the caret.
+        x, y = self.font.find(self.frame(name+"-insert"), "abc", range(3))
+        self.compose(name, (x+3, y))
         if not emacs:
             self.key("esc")
         self.words(name+"-committed", "abc", "riginal", "日本語")
@@ -479,6 +484,12 @@ class Guest:
             self.words(name + "-bracket", "Bracket")
             self.keys("ctrl+shift+v")
             expected = "a\rb\rc\rd   Z\x1b[200~a\r\nb\nc\rd   \x1b[201~"
+        elif name == "copy-history":
+            self.words(name, "row089")
+            self.keys("ctrl+shift+spc v g")
+            self.expect(name + "-selected", lambda im: im.getpixel((208, 8)) != (0, 0, 0))
+            self.keys("ctrl+shift+c esc ctrl+shift+v")
+            expected = "ok"
         elif name == "drag-history":
             self.words(name, "row089")
             self.pointer(63, 738, "left")
@@ -706,9 +717,9 @@ class Guest:
             if ImageChops.difference(prompt, self.frame("prompt-repaint")).getbbox():
                 raise AssertionError("sparse prompt update differs from full redraw")
         elif name == "wide-cursor":
-            def block(im):
+            def block(im, left=28):
                 # Both halves must show the gray block and white glyph ink.
-                for x in (28, 38):
+                for x in (left, left + 10):
                     pixels = im.crop((x, 8, x + 10, 28)).convert("L").histogram()
                     if sum(pixels[120:137]) < 70 or sum(pixels[220:]) < 10:
                         return False
@@ -724,8 +735,13 @@ class Guest:
                         and self.font.find(im, "after", [3]) == (4, 3)
                         and self.font.find(im, "tabs", [4]) == (8, 4))
             self.shell("touch move-cursor")
-            self.expect(name + "-restored", lambda im: not block(im) and wide_edits(im)
-                        and self.font.find(im, "日本語", [0]) == (0, 0))
+            wait_for("terminal width", lambda: self.shell("cat wide-columns 2>/dev/null || true"))
+            margin = 8 + (int(self.shell("cat wide-columns")) - 2) * 10
+            self.expect(name + "-pending", lambda im: block(im, margin) and not block(im))
+            self.shell("touch leave-margin")
+            self.expect(name + "-restored", lambda im: not block(im) and not block(im, margin)
+                        and wide_edits(im) and self.font.find(im, "日本語", [0]) == (0, 0)
+                        and im.crop((28, 8, 48, 28)) == im.crop((margin, 8, margin + 20, 28)))
         elif name == "history":
             def live(im):
                 return (self.font.numbered_rows(im, 11963)
@@ -866,6 +882,11 @@ class Guest:
             self.expect("one-word", one_word)
             self.key("n")
             self.expect("one-word-cycle", one_word)
+            self.keys("esc ctrl+shift+spc slash c a t s x ret")
+            self.expect("copy-search-miss", lambda im: self.font.find(
+                im.crop((0, im.height - 32, im.width, im.height)), "catsx", [0]) == (1, 0))
+            self.keys("backspace ret")
+            self.expect("copy-search-hit", lambda im: im.getpixel((48, 8))[0] > 100)
             self.keys("esc ctrl+shift+spc v shift+5 y ctrl+shift+v shift+5")
             self.keys("ctrl+shift+spc j 0 w w b v l l y ctrl+shift+v")
             expected = "(a(b)c)%日本語"
@@ -961,7 +982,7 @@ class Guest:
             self.keys("ctrl+shift+ret")
             self.expect("split-shell", lambda im: im.crop((530, 8, 760, 28)).convert("L")
                         .point(lambda v: 255 if v > 100 else 0).histogram()[255] > 300)
-            self.keys("p y t h o n 3 spc w o r k e r dot p y ret")
+            self.keys("p y t h o n 3 spc w o r k e r dot p y spc l o a d ret")
             busy = lambda im: im.crop((530, 60, 940, 690)).convert("L").histogram()
             self.expect("split-busy", lambda im: sum(busy(im)[120:]) > 5000)
             self.pointer(60, 18, "left")
@@ -1026,7 +1047,16 @@ class Guest:
                         .point(lambda v: 255 if v > 20 else 0).histogram()[255] > 2500)
             self.keys("esc esc ctrl+spc")
             before = int(self.shell("grep -c fcitx5.IME.thread.started bcon.log"))
-            self.keys("ctrl+equal " * 28 + "ctrl+shift+f")
+            # Reflowing a full history in a debug build can take longer than
+            # the guest keyboard queue can buffer a burst of zoom shortcuts.
+            def zoom_count():
+                return int(self.shell("grep -c 'LCD font resize complete' bcon.log || true"))
+
+            start = zoom_count()
+            for step in range(1, 29):
+                self.key("ctrl", "equal")
+                wait_for(f"font resize {step}", lambda: zoom_count() >= start + step, 15)
+            self.keys("ctrl+shift+f")
             self.shell(f"timeout 20 sh -c 'until test $(grep -c fcitx5.IME.thread.started bcon.log) "
                        f"-gt {before}; do sleep .1; done'")
             self.expect("large-search", lambda im: im.getpixel((900, 700))[2] > 40)
@@ -1174,7 +1204,7 @@ class Guest:
                     raise AssertionError("Empty Unicode report")
                 self.width = {"unicode": version, "tested": wide["n_total"], "mismatches": wide["n_errors"]}
                 (self.artifacts / "width.json").write_text(report)
-        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "key-modes", "drag-history", "paste-bytes", "paste-confirm"):
+        if name not in EDITORS and name not in TUI and name not in ("bash", "zsh", "tmux-panes", "ime-timeout", "key-modes", "drag-history", "copy-history", "paste-bytes", "paste-confirm"):
             self.key("ret")
         if name == "kitty":
             self.expect("kitty-overwrite", lambda im: image_bars(im, "kitty")

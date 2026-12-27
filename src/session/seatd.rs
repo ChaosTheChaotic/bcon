@@ -131,14 +131,24 @@ impl SeatSession {
     /// Returns true if events were processed
     pub fn dispatch(&mut self) -> Result<bool> {
         self.drain_closes();
-        loop {
+        let mut processed = false;
+        // Drain queued logind messages before classifying a failed presentation.
+        // Bound each batch so continuous device activity cannot starve input.
+        for _ in 0..64 {
             match self.seat.dispatch(0) {
-                Ok(count) => return Ok(count > 0),
+                Ok(0) => break,
+                Ok(_) => processed = true,
                 Err(err) if err.0 == libc::EINTR => continue,
-                Err(err) if err.0 == libc::EAGAIN => return Ok(false),
+                Err(err) if err.0 == libc::EAGAIN => break,
                 Err(err) => return Err(err).context("Failed to dispatch seat events"),
             }
         }
+        // libseat reports a closed seatd connection as "no events". Without
+        // this, the socket stays readable and wakes the main loop forever.
+        if !processed {
+            check_connection(self.get_fd()?)?;
+        }
+        Ok(processed)
     }
 
     /// Try to receive a session event (non-blocking)
@@ -149,6 +159,8 @@ impl SeatSession {
     /// Open a device (DRM or evdev)
     ///
     pub fn open_device<P: AsRef<Path>>(&mut self, path: P) -> Result<OwnedFd> {
+        // libseat converts the path to a UTF-8 CString internally.
+        anyhow::ensure!(path.as_ref().to_str().is_some_and(|s| !s.contains('\0')), "Invalid seat device path");
         let device = self
             .seat
             .open_device(&path)
@@ -208,6 +220,14 @@ impl SeatSession {
     }
 }
 
+fn check_connection(socket: RawFd) -> Result<()> {
+    let mut fd = libc::pollfd { fd: socket, events: 0, revents: 0 };
+    // SAFETY: poll gets one valid pollfd and does not retain it.
+    unsafe { libc::poll(&mut fd, 1, 0) };
+    anyhow::ensure!(fd.revents & (libc::POLLHUP | libc::POLLERR) == 0, "Seat connection closed");
+    Ok(())
+}
+
 impl Drop for SeatSession {
     fn drop(&mut self) {
         self.drain_closes();
@@ -222,10 +242,15 @@ impl Drop for SeatSession {
 mod tests {
     use super::*;
 
-    // Note: These tests require seatd or logind to be running
-    // and the user to have appropriate permissions.
-    // Skip in CI environment.
+    #[test]
+    fn a_closed_seat_socket_is_an_error() {
+        let (client, server) = std::os::unix::net::UnixStream::pair().unwrap();
+        check_connection(client.as_raw_fd()).unwrap();
+        drop(server);
+        assert!(check_connection(client.as_raw_fd()).is_err());
+    }
 
+    // Requires a running seatd or logind and permission to open a session.
     #[test]
     #[ignore]
     fn test_open_session() {

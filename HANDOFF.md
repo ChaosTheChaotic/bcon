@@ -2,6 +2,60 @@
 
 ## No active task
 
+## Source audit of December 25
+
+Branch `fix/audit-dec25` from 61b5140, including PR #93. Nine areas were
+audited and each confirmed defect has a fix. See the changelog and commits.
+
+Docker ARM64: 718 tests pass as root and as a user, plus 19 font and llvmpipe
+tests. Not run: the KVM suite including issue58, physical displays, and an
+fcitx5 failure while typing.
+
+Left as is: a shell that ignores SIGHUP survives logging out of a shared login,
+because the hangup also ends its supervisor. drm-ffi 0.7.1 trusts the count of
+its second GETRESOURCES call, so a connector added in between is read from
+uninitialized memory.
+
+## Text rendering experiments of December 23
+
+The integrated changes cover decorations, emoji fallback, sextants, eighth
+blocks and straight box strokes. See the [progress log](docs/text-plan/progress.ja.md)
+for remaining trials. Refresh comparisons against current main before resuming.
+
+## Memory use after 1.11.0
+
+Branch `perf/history-memory`, stacked on `fix/source-audit-1.11` (PR #89).
+See [measurements](docs/performance.md#december-22-2026-memory-of-history-fonts-and-shaders).
+Not run: the KVM suite including issue58, llvmpipe or Intel/AMD displays with
+the idle shader compiler release, and recovery from a lost GL context.
+Release builds of the extended random row test passed 20,000 seeds.
+
+## Source audit after 1.11.0
+
+Branch `fix/source-audit-1.11` from 86e5d95. Five rounds of audit, fix and
+review ended with a review and random tests without new defects. See the
+changelog and commit messages. The user rejects restricting features for
+security: appearance, speed and convenience come first.
+
+Docker ARM64: 672 passed, 25 ignored, plus six llvmpipe tests. Clippy, no-default
+features and the x86-64 check pass. On the Parallels guest the release build
+was compared with 1.11.0 for text, box drawing, dim text, accents, Sixel,
+mpv, Vim and Japanese input with real fcitx5. PTY throughput and full-screen
+redraw times match 1.11.0 (about 110 MB/s, limited by the guest PTY).
+
+Not run: the KVM suite including the issue58 release gate, physical displays,
+the display color reset after a real compositor, a login through the changed
+`bcon@.service` unit, and a real fcitx5 crash. The capability change was
+checked with systemd-run and the unit's old and new settings.
+
+Left as is:
+
+- Strikethrough and underlines are missing on box and Powerline cells.
+- Selection and search tints are opaque over images with z < 0.
+- `terminal.ime_disabled_apps` is parsed but has no effect. CLAUDE.md still
+  lists automatic IME disabling as a feature.
+- Safe mode does not clear display colors left by another compositor.
+
 ## Parallels display recovery
 
 Branch `fix/parallels-display-recovery` from c4ed1b2. On 2026-12-18
@@ -297,8 +351,7 @@ Found while auditing against xterm's graphics_sixel.c (2026-12-12).
   ForwardKey path has no keycode, so the base keysym must be remembered.
 - Key repeat filter: decide modifiers by keysym (`ctrl:nocaps` Control
   repeats today).
-- fcitx5: Shift-tap drops the pending preedit (also in released bcon); a
-  Shift held during a mouse drag toggles the IME like a Shift tap.
+- fcitx5: Shift-tap drops the pending preedit (also in released bcon).
 - AltGr no longer counts as Alt (VT switch, alt keybinds); intended, revisit
   if users complain.
 - Testing on Parallels: tests/automation/prl_checks.py drives the VM from

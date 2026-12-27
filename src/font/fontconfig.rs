@@ -25,7 +25,7 @@ pub struct FontData {
 }
 
 impl FontMatch {
-    fn load(&self) -> Result<FontData> {
+    pub(super) fn load(&self) -> Result<FontData> {
         Ok(FontData { bytes: load_font_file(&self.path)?.into(), index: self.index })
     }
 }
@@ -119,8 +119,8 @@ impl FontFinder {
         None
     }
 
-    /// Search for color emoji font
-    pub fn find_emoji(&self) -> Option<FontMatch> {
+    /// Try known families first. Only enumerate other faces on a miss.
+    pub fn emoji_fonts(&self) -> impl Iterator<Item = FontMatch> + '_ {
         let candidates = [
             "Noto Color Emoji",
             "Apple Color Emoji",
@@ -128,14 +128,49 @@ impl FontFinder {
             "EmojiOne",
         ];
 
-        for name in candidates {
-            if let Some(m) = self.find_font(name) {
-                return Some(m);
-            }
-        }
+        candidates.into_iter().filter_map(|name| self.find_font(name))
+            .chain(std::iter::once_with(|| self.color_fonts()).flatten())
+    }
 
-        warn!("Color emoji font not found");
-        None
+    fn color_fonts(&self) -> Vec<FontMatch> {
+        use fontconfig_sys as fc;
+        use std::ptr;
+
+        let mut query = fontconfig::Pattern::new(&self._fc);
+        query.add_string(c"family", c"emoji");
+        // Do not trim faces with overlapping charsets. Their ligatures can differ.
+        // SAFETY: the query stays live and FontSet takes ownership of the result.
+        let fonts = unsafe {
+            let pattern = query.as_mut_ptr();
+            fc::FcConfigSubstitute(ptr::null_mut(), pattern, fc::FcMatchPattern);
+            fc::FcDefaultSubstitute(pattern);
+            let mut result = fc::FcResultNoMatch;
+            let set = fc::FcFontSort(ptr::null_mut(), pattern, 0, ptr::null_mut(), &mut result);
+            if set.is_null() { return Vec::new(); }
+            let fonts = fontconfig::FontSet::from_raw(&self._fc, set);
+            if (*set).nfont == 0 { return Vec::new(); }
+            fonts
+        };
+        fonts.iter().filter_map(|mut face| {
+            let mut color = 0;
+            // SAFETY: the pattern is borrowed for this call only.
+            let status = unsafe {
+                fc::FcPatternGetBool(face.as_mut_ptr(), c"color".as_ptr(), 0, &mut color)
+            };
+            if status != fc::FcResultMatch || color == 0 { return None; }
+            Some(FontMatch {
+                path: face.filename()?.into(),
+                family: face.get_string(c"family").unwrap_or_default().into(),
+                index: u32::try_from(face.face_index().unwrap_or(0)).ok()? & 0xffff,
+            })
+        }).collect()
+    }
+
+    pub fn find_emoji(&self) -> Option<FontMatch> {
+        self.emoji_fonts().next().or_else(|| {
+            warn!("Color emoji font not found");
+            None
+        })
     }
 
     /// Search for Nerd Font (symbol/icon font)
@@ -187,7 +222,7 @@ pub fn resolve_font(specifier: &str) -> Result<FontData> {
 
 pub fn resolve_face(specifier: &str) -> Result<FontMatch> {
     let path = std::path::Path::new(specifier);
-    if path.is_absolute() && path.exists() {
+    if path.is_absolute() && path.is_file() {
         info!("Font loaded from path: {}", specifier);
         return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
@@ -205,7 +240,7 @@ pub fn resolve_face(specifier: &str) -> Result<FontMatch> {
     }
 
     // Last resort: try as relative path
-    if path.exists() {
+    if path.is_file() {
         info!("Font loaded from relative path: {}", specifier);
         return Ok(FontMatch { path: path.into(), family: specifier.into(), index: 0 });
     }
@@ -318,7 +353,7 @@ pub fn find_font_for_char(ch: char) -> Option<FontMatch> {
         unsafe { fontconfig_sys::FcCharSetHasChar(set.0.as_ptr(), ch as u32) == 0 }
     })) { return None; }
     let _fc = Fontconfig::new()?;
-    let query = std::ffi::CString::new(format!(":charset={:X}", ch as u32)).ok()?;
+    let query = std::ffi::CString::new(format!(":charset={:X}:scalable=true:color=false", ch as u32)).ok()?;
     unsafe { match_pattern(fontconfig_sys::FcNameParse(query.as_ptr().cast()), None) }
 }
 
@@ -341,6 +376,16 @@ unsafe fn match_pattern(pattern: *mut fontconfig_sys::FcPattern, requested: Opti
             .then(|| CStr::from_ptr(ptr.cast()).to_bytes())
     };
     let result = (|| {
+        // FcFontMatch treats the requested properties as preferences. The
+        // monochrome fallback path cannot load a bitmap-only color strike.
+        if requested.is_none() {
+            let mut color = 0;
+            let mut outline = 0;
+            if fc::FcPatternGetBool(matched, c"color".as_ptr(), 0, &mut color) == fc::FcResultMatch
+                && color != 0
+                && fc::FcPatternGetBool(matched, c"outline".as_ptr(), 0, &mut outline) == fc::FcResultMatch
+                && outline == 0 { return None; }
+        }
         let mut index = 0;
         fc::FcPatternGetInteger(matched, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
         if let Some(name) = requested {

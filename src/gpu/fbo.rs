@@ -57,7 +57,7 @@ pub struct Fbo {
 }
 
 // Both scroll targets use the same immutable screen-copy pipeline.
-struct Blitter {
+pub struct Blitter {
     blit_program: glow::Program,
     blit_vao: glow::VertexArray,
     u_texture: glow::UniformLocation,
@@ -84,15 +84,49 @@ fn set_scissor(gl: &glow::Context, (x, y, w, h): (f32, f32, f32, f32),
         _ => (x0, fh - y1, w, h),
     };
     unsafe {
-        gl.scissor(sx, sy, sw, sh);
+        gl.scissor(sx, sy, sw.max(0), sh.max(0));
+    }
+}
+
+impl Blitter {
+    pub fn destroy(self: Rc<Self>, gl: &glow::Context) {
+        if let Ok(blit) = Rc::try_unwrap(self) {
+            // SAFETY: the last owner releases both names on their current context.
+            unsafe {
+                gl.delete_program(blit.blit_program);
+                gl.delete_vertex_array(blit.blit_vao);
+            }
+        }
+    }
+
+    pub fn new(gl: &glow::Context) -> Result<Rc<Self>> {
+        // SAFETY: the caller owns the current GL context.
+        unsafe {
+            let blit_program = super::shader::compile_program(gl, ["blit_vs", "blit_fs", "blit_link"], BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
+            let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
+            let u_texture = gl.get_uniform_location(blit_program, "u_texture")
+                .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
+            let blit_vao = gl.create_vertex_array()
+                .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
+            cleanup.disarm();
+            Ok(Rc::new(Self { blit_program, blit_vao, u_texture }))
+        }
     }
 }
 
 impl Fbo {
+    #[cfg(test)]
     /// Create FBO with specified size
     pub fn new(gl: &glow::Context, width: u32, height: u32) -> Result<Self> {
         Self::allocate(gl, width, height, None)
     }
+
+    /// Create with a pipeline compiled earlier, if there is one.
+    pub fn new_with(gl: &glow::Context, width: u32, height: u32, blit: Option<&Rc<Blitter>>) -> Result<Self> {
+        Self::allocate(gl, width, height, blit.cloned())
+    }
+
+    pub fn blitter(&self) -> &Rc<Blitter> { &self.blit }
 
     pub fn spare(&self, gl: &glow::Context) -> Result<Self> {
         self.with_size(gl, self.width, self.height)
@@ -159,14 +193,7 @@ impl Fbo {
             let blit = if let Some(blit) = shared {
                 blit
             } else {
-                let blit_program = super::shader::compile_program(gl, ["blit_vs", "blit_fs", "blit_link"], BLIT_VERTEX_SHADER, BLIT_FRAGMENT_SHADER)?;
-                let cleanup = super::Cleanup::new(|| gl.delete_program(blit_program));
-                let u_texture = gl.get_uniform_location(blit_program, "u_texture")
-                    .ok_or_else(|| anyhow!("u_texture uniform not found"))?;
-                let blit_vao = gl.create_vertex_array()
-                    .map_err(|e| anyhow!("Failed to create blit VAO: {}", e))?;
-                cleanup.disarm();
-                Rc::new(Blitter { blit_program, blit_vao, u_texture })
+                Blitter::new(gl)?
             };
 
             cleanup_fbo.disarm();
@@ -225,16 +252,22 @@ impl Fbo {
         }
     }
 
-    /// Experiment with scrolling between distinct buffers. The caller
-    /// redraws the exposed rows and keeps both margins clear.
+    /// Scroll between distinct buffers. The caller redraws the exposed
+    /// rows. Clear the margins, which can hold ink from an older frame or
+    /// rows from a grid with another font size.
     pub(crate) fn copy_rows_up(&self, gl: &glow::Context, previous: &Self,
-                               top: i32, height: i32, shift: i32) {
+                               top: i32, height: i32, shift: i32, margin_color: (f32, f32, f32)) {
         assert_ne!(self.framebuffer, previous.framebuffer);
         assert_eq!(self.size(), previous.size());
         assert!(shift > 0 && shift < height && top >= 0 && top + height <= self.height as i32);
         let y = self.height as i32 - top;
         let w = self.width as i32;
         self.bind(gl);
+        let bottom = (top + height) as f32;
+        self.clear_regions(gl, [
+            (0., 0., w as f32, top as f32),
+            (0., bottom, w as f32, self.height as f32 - bottom),
+        ], 0, margin_color);
         unsafe {
             gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(previous.framebuffer));
             gl.blit_framebuffer(0, y - height, w, y - shift,
@@ -336,11 +369,8 @@ impl Fbo {
         unsafe {
             gl.delete_framebuffer(self.framebuffer);
             gl.delete_texture(self.texture);
-            if let Ok(blit) = Rc::try_unwrap(self.blit) {
-                gl.delete_program(blit.blit_program);
-                gl.delete_vertex_array(blit.blit_vao);
-            }
         }
+        self.blit.destroy(gl);
     }
 }
 

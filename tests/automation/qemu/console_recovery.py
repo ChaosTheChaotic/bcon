@@ -9,7 +9,7 @@ import tempfile
 import time
 
 from console_media import install_console
-from package_guest import authenticate
+from package_guest import authenticate, authenticate_getty
 from run import CACHE, ROOT, check_flip_timeouts, machine, wait_for
 
 
@@ -90,9 +90,14 @@ sudo systemctl reset-failed bcon@tty2 2>/dev/null || true""")
         # limit as a broken renderer. Do not kill the service itself.
         sh("""set -e
 sudo timeout 65 bash -c '
+set -e
+previous=
 for i in {1..15}; do
-    until pid=$(pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt); do sleep .1; done
+    # pgrep can still see the previous child until bcon reaps it.
+    until pid=$(pgrep -P "$(systemctl show -p MainPID --value bcon@tty2)" -x bcon-prompt) &&
+          [ "$pid" != "$previous" ]; do sleep .1; done
     kill -KILL "$pid"
+    previous=$pid
     sleep .2
 done'""")
     elif case in ("crash", "fedora"):
@@ -404,8 +409,7 @@ EOF
 cp .bash_profile .bashrc
 sudo systemctl restart getty@tty2
 sudo chvt 2""")
-    time.sleep(2)
-    authenticate(guest, password)
+    authenticate_getty(guest, password)
     guest.expect("before", lambda im: im.getpixel((200, 200)) == (20, 170, 80))
     pid = int(sh("pgrep -u tester -x bcon"))
     shell = sh(f"pgrep -P {pid} -x bash")
@@ -548,8 +552,7 @@ cp .bash_profile .bashrc
 touch pids events state
 sudo systemctl restart getty@tty2
 sudo chvt 2""")
-    time.sleep(2)
-    authenticate(guest, password)
+    authenticate_getty(guest, password)
     wait_for("pointer reader", lambda: sh("cat pids").strip(), 10)
     # The shell can start before the first modeset. Input is intentionally
     # suppressed until the initial display is active.

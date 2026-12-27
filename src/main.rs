@@ -22,8 +22,6 @@ mod font;
 mod gpu;
 #[cfg(test)]
 mod gpu_bench;
-#[cfg(target_os = "linux")]
-mod handoff;
 mod input;
 mod latency;
 #[cfg(target_arch = "aarch64")]
@@ -43,7 +41,6 @@ use std::time::{Duration, Instant};
 
 #[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::cell::RefCell;
-#[cfg(all(target_os = "linux", feature = "seatd"))]
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -109,12 +106,21 @@ fn poll_terminals(fds: &mut Vec<libc::pollfd>, tabs: &pane::tab::TabManager, pre
 }
 
 fn wait_for_activity(fds: &mut [libc::pollfd], deadline: Instant) {
-    wait_for_activity_or_exit(fds, deadline, |_| false);
+    wait_unless_live(fds, deadline, |_| false);
 }
 
-/// Like `wait_for_activity`, but a hangup on a descriptor for which
-/// `child_exited` returns true ends the wait so the pane can be reaped.
-fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_exited: impl Fn(i32) -> bool) {
+/// Wait for any descriptor, including the PTYs from `poll_terminals`. A
+/// finished pane ends the wait so it can be reaped.
+fn wait_for_terminals(fds: &mut [libc::pollfd], deadline: Instant, tabs: &pane::tab::TabManager) {
+    wait_unless_live(fds, deadline, |fd| {
+        tabs.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
+            (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && !pane.terminal.finished()
+        })
+    });
+}
+
+/// Only suppress repeated hangups from a PTY whose child is still running.
+fn wait_unless_live(fds: &mut [libc::pollfd], deadline: Instant, live_pty: impl Fn(i32) -> bool) {
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -135,7 +141,7 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_
         {
             return;
         }
-        if fds.iter().any(|p| p.revents & libc::POLLHUP != 0 && child_exited(p.fd)) {
+        if fds.iter().any(|p| p.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 && !live_pty(p.fd)) {
             return;
         }
         // A background PTY with no slave can report HUP on every poll. Ignore
@@ -144,6 +150,31 @@ fn wait_for_activity_or_exit(fds: &mut [libc::pollfd], deadline: Instant, child_
             p.fd = -1;
         }
     }
+}
+
+#[test]
+fn requires_pty_hangup_ends_the_wait_only_after_the_child_exits() {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    // Put a master without a slave behind the pane, as if its running child
+    // had closed the terminal. Keep the original so the child gets no SIGHUP.
+    let term = terminal::Terminal::new(20, 5).unwrap();
+    let fd = term.pty_fd();
+    let hung = nix::pty::openpty(None, None).unwrap();
+    drop(hung.slave);
+    // SAFETY: `fd` stays open and owned by the pane. The copy is owned here.
+    let _original = unsafe {
+        let copy = libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0);
+        assert!(copy >= 0 && libc::dup2(hung.master.as_raw_fd(), fd) == fd);
+        std::os::fd::OwnedFd::from_raw_fd(copy)
+    };
+    let tabs = pane::tab::TabManager::new(term, pane::PaneRect { x: 0., y: 0., width: 160., height: 80. });
+    let wait = Duration::from_millis(60);
+    let start = Instant::now();
+    wait_for_terminals(&mut [read_pollfd(fd)], start + wait, &tabs);
+    assert!(start.elapsed() >= wait);
+    let start = Instant::now();
+    wait_for_activity(&mut [read_pollfd(fd)], start + Duration::from_secs(5));
+    assert!(start.elapsed() < Duration::from_secs(1));
 }
 
 // A broken login child can keep exiting while the renderer stays healthy.
@@ -237,63 +268,6 @@ fn ellipse_sdf(nx: f32, ny: f32, rx: f32, ry: f32, len: f32) -> f32 {
     (len - 1.0) * k.min(rx.min(ry))
 }
 
-/// Calculate shortest distance from point P to line segment AB.
-///
-/// Used for anti-aliased outline rendering of powerline triangle shapes.
-///
-/// # Algorithm
-/// Uses point-to-line projection to find the closest point on segment AB:
-///
-/// 1. Compute vectors: v = B - A (segment direction), w = P - A (point offset)
-/// 2. Project P onto infinite line AB: t = dot(v, w) / dot(v, v)
-/// 3. Clamp t to [0, 1] to stay within segment
-/// 4. Return distance from P to the clamped projection point
-///
-/// # Geometric Cases
-/// - t < 0 (c1 <= 0): Point projects before segment start A → return |PA|
-/// - t > 1 (c2 <= c1): Point projects after segment end B → return |PB|
-/// - 0 <= t <= 1: Point projects within segment → return perpendicular distance
-///
-/// # Arguments
-/// * `px`, `py` - Point coordinates
-/// * `ax`, `ay` - Segment start (A)
-/// * `bx`, `by` - Segment end (B)
-///
-/// # Reference
-/// <https://en.wikipedia.org/wiki/Distance_from_a_point_to_a_line>
-#[inline]
-fn distance_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
-    let vx = bx - ax; // Segment direction vector
-    let vy = by - ay;
-    let wx = px - ax; // Vector from segment start to point
-    let wy = py - ay;
-
-    // c1 = dot(v, w): projection of w onto v (unnormalized)
-    let c1 = vx * wx + vy * wy;
-    if c1 <= 0.0 {
-        // Point projects before segment start: closest point is A
-        return (wx * wx + wy * wy).sqrt();
-    }
-
-    // c2 = dot(v, v) = |v|²: squared length of segment
-    let c2 = vx * vx + vy * vy;
-    if c2 <= c1 {
-        // Point projects after segment end: closest point is B
-        let dx = px - bx;
-        let dy = py - by;
-        return (dx * dx + dy * dy).sqrt();
-    }
-
-    // Point projects within segment: compute perpendicular distance
-    // t = c1 / c2 is the normalized projection parameter (0 <= t <= 1)
-    let t = c1 / c2;
-    let proj_x = ax + t * vx;
-    let proj_y = ay + t * vy;
-    let dx = px - proj_x;
-    let dy = py - proj_y;
-    (dx * dx + dy * dy).sqrt()
-}
-
 /// sRGB to linear conversion (same calculation as shader)
 #[allow(dead_code)]
 fn srgb_to_linear(c: f32) -> f32 {
@@ -321,6 +295,12 @@ fn is_transition_char(ch: char) -> bool {
     constants::is_transition_char(ch as u32)
 }
 
+// Pass 1 must paint the background when Pass 2 skips the foreground.
+fn ink_visible(attrs: terminal::grid::CellAttrs, blink_visible: bool) -> bool {
+    use terminal::grid::CellAttrs;
+    !attrs.contains(CellAttrs::HIDDEN) && (blink_visible || !attrs.contains(CellAttrs::BLINK))
+}
+
 fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontStyle {
     use font::lcd_atlas::FontStyle;
     use terminal::grid::CellAttrs;
@@ -332,10 +312,50 @@ fn cell_font_style(attrs: terminal::grid::CellAttrs) -> font::lcd_atlas::FontSty
     }
 }
 
+/// Undercurl geometry relative to the cell top. The quad ends at the cell
+/// bottom, so no ink leaves the row and partial repaints erase the wave.
+struct CurlyWave { top: f32, center: f32, amplitude: f32, wavelength: f32, thickness: f32 }
+
+impl CurlyWave {
+    fn new(cell_w: f32, cell_h: f32, ascent: f32) -> Self {
+        let desc = (cell_h - ascent).max(2.0);
+        let amplitude = (desc * 0.3).clamp(1.0, 3.0);
+        let thickness = (desc * 0.12).clamp(1.0, 1.5);
+        let half = amplitude + thickness * 0.5 + 0.5;
+        Self { top: cell_h - 2.0 * half, center: cell_h - half, amplitude, thickness,
+               wavelength: (cell_w * 1.3).max(6.0) }
+    }
+}
+
+/// Thickness of underlines and strikethrough. One pixel at common sizes,
+/// growing with large and high density text.
+fn decoration_height(cell_h: f32) -> f32 {
+    (cell_h * 0.05).round().max(1.0)
+}
+
+#[test]
+fn decorations_scale_with_large_cells() {
+    assert_eq!([16., 20., 28., 38., 60.].map(decoration_height), [1., 1., 1., 2., 3.]);
+}
+
+/// Faint text (SGR 2) moves halfway to its background, so it stays weaker
+/// than normal text on light themes too.
+fn faint(fg: [f32; 4], bg: [f32; 4]) -> [f32; 4] {
+    [(fg[0] + bg[0]) * 0.5, (fg[1] + bg[1]) * 0.5, (fg[2] + bg[2]) * 0.5, fg[3]]
+}
+
+#[test]
+fn faint_text_loses_contrast_on_dark_and_light_backgrounds() {
+    let (black, white) = ([0., 0., 0., 1.], [1.; 4]);
+    assert_eq!(faint(white, black), [0.5, 0.5, 0.5, 1.]);
+    assert_eq!(faint(black, white), [0.5, 0.5, 0.5, 1.]);
+}
+
 struct BlockText {
     row: usize,
     cursor: usize,
     x: f32,
+    y: f32,
     baseline: f32,
     width: f32,
     fg: [f32; 4],
@@ -345,12 +365,13 @@ struct BlockText {
 
 fn draw_block_text(
     renderer: &mut gpu::LcdTextRendererInstanced,
-    atlas: &font::LcdGlyphAtlas,
+    atlas: &mut font::LcdGlyphAtlas,
     grid: &terminal::grid::Grid,
     shaped: Option<&[Option<font::shaper::ShapedGlyph>]>,
+    font_data: Option<&font::fontconfig::FontData>,
     block: BlockText,
 ) {
-    let BlockText { row, cursor, x, baseline, width, fg, bg, blink_visible } = block;
+    let BlockText { row, cursor, x, y, baseline, width, fg, bg, blink_visible } = block;
     use terminal::grid::CellAttrs;
     // Shaping stops at spaces. Include immediate neighbors for italic
     // overhangs even when the cursor itself is on a space.
@@ -365,24 +386,67 @@ fn draw_block_text(
     let mut skip = first;
     for col in first..end {
         let cell = grid.cell(row, col);
-        if col < skip || cell.width == 0 || cell.ch() == ' '
-            || cell.attrs.contains(CellAttrs::HIDDEN)
+        if col < skip || cell.width == 0 || cell.grapheme == " "
+            || !ink_visible(cell.attrs, blink_visible)
             || (col != cursor && cell.attrs.contains(CellAttrs::IS_EMOJI))
-            || (!blink_visible && cell.attrs.contains(CellAttrs::BLINK))
         {
             continue;
         }
         let origin = x + (col as f32 - cursor as f32) * atlas.cell_width;
         let start = renderer.instance_count();
+        let cell_w = atlas.cell_width;
         let fit = |renderer: &mut gpu::LcdTextRendererInstanced| {
             if cell.attrs.contains(CellAttrs::SIZED_TEXT) {
-                renderer.fit_text_width(start, origin, atlas.cell_width * cell.width as f32);
+                renderer.fit_text_width(start, origin, cell_w * cell.width as f32);
             }
         };
-        if cell.grapheme.len() > cell.ch().len_utf8()
-            && cell_font_style(cell.attrs) == font::lcd_atlas::FontStyle::Regular
+        // The text pass draws these without a font glyph.
+        if let Some(shape) = drawing::cell_mask::Shape::for_char(cell.ch()) {
+            if col == cursor {
+                renderer.push_cell_mask(shape, [x, y, width, atlas.cell_height], fg, bg, atlas);
+            }
+            continue;
+        }
+        if matches!(cell.ch() as u32, 0x2580..=0x2590 | 0x2594..=0x2595) {
+            if col == cursor {
+                let (dx, dy, w, h) = drawing::geometry::block_strip(cell.ch() as u32, width, atlas.cell_height);
+                renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+            }
+            continue;
+        }
+        if (constants::SEXTANT_START..=constants::SEXTANT_END).contains(&(cell.ch() as u32)) {
+            if col == cursor {
+                drawing::geometry::sextant(cell.ch() as u32, width, atlas.cell_height, |dx, dy, w, h| {
+                    renderer.push_rect(x + dx, y + dy, w, h, fg, atlas);
+                });
+            }
+            continue;
+        }
+        if col == cursor && ('─'..='╿').contains(&cell.ch())
+            && draw_box_drawing(cell.ch(), x, y, width, atlas.cell_height, fg, bg, atlas, renderer)
         {
-            if let Some(glyphs) = atlas.cluster(&cell.grapheme) {
+            continue;
+        }
+        if let Some(bar) = progress_bar(cell, atlas) {
+            if col == cursor {
+                renderer.push_glyph_with_info(&bar, origin, baseline, fg, bg, 1.0);
+            }
+            continue;
+        }
+        let style = rendered_style(cell, atlas);
+        if is_narrow_icon(cell, style)
+            && !(col + 1 < grid.cols() && icon_has_space(cell, grid.cell(row, col + 1))
+                && !(col > 0 && is_narrow_icon(grid.cell(row, col - 1), style)))
+        {
+            if let Some(icon) = atlas.fitted_icon(cell.ch()) {
+                renderer.push_glyph_with_info(&icon, origin, baseline, fg, bg, 1.0);
+                continue;
+            }
+        }
+        if col.abs_diff(cursor) <= 1 && cell.grapheme.len() > cell.ch().len_utf8() {
+            // A later pane may have evicted the layout. Resolve neighboring
+            // marks too, so their ink cannot move into the cursor column.
+            if let Some(glyphs) = font_data.and_then(|data| atlas.resolve_cluster(&cell.grapheme, style, data)) {
                 for glyph in glyphs {
                     renderer.push_glyph_with_info(glyph, origin, baseline, fg, bg, 1.0);
                 }
@@ -391,23 +455,72 @@ fn draw_block_text(
             }
         }
         if let Some(sg) = shaped.and_then(|map| map[col]).filter(|g| g.glyph_id != 0) {
-            let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
+            let key = font::lcd_atlas::GlyphKey::shaped(style, sg.glyph_id);
             if let Some(info) = atlas.get_glyph_by_id(&key) {
+                let info = sg.placed(*info);
                 let left = (origin + info.bearing_x).round();
                 if left < x + width && left + info.width as f32 > x {
-                    renderer.push_glyph_with_info(info, origin, baseline, fg, bg, 1.0);
+                    renderer.push_glyph_with_info(&info, origin, baseline, fg, bg, 1.0);
                 }
                 skip = col + sg.cell_span as usize;
                 continue;
             }
         }
         if col.abs_diff(cursor) <= 1 {
+            // Block elements and Powerline symbols have no cached glyph yet.
+            for ch in cell.grapheme.chars().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
+                atlas.ensure_glyph_styled(ch, style, origin.fract());
+            }
             renderer.push_text_with_bg_lcd_styled(
-                &cell.grapheme, origin, baseline, fg, bg, 1.0, cell_font_style(cell.attrs), atlas,
+                &cell.grapheme, origin, baseline, fg, bg, 1.0, style, atlas,
             );
             fit(renderer);
         }
     }
+}
+
+fn progress_bar(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> Option<font::lcd_atlas::GlyphInfo> {
+    if !('\u{ee00}'..='\u{ee05}').contains(&cell.ch())
+        || cell.width != 1 || cell.grapheme.len() != cell.ch().len_utf8()
+    {
+        return None;
+    }
+    atlas.progress_bar(cell.ch())
+}
+
+// Use the upright icon in both text passes. Bold and italic outlines can
+// extend into an occupied neighbor even in a Mono Nerd Font.
+fn rendered_style(cell: &terminal::grid::Cell, atlas: &mut font::LcdGlyphAtlas) -> font::lcd_atlas::FontStyle {
+    use font::lcd_atlas::FontStyle;
+    let style = cell_font_style(cell.attrs);
+    if style != FontStyle::Regular && font::freetype::is_icon_pua(cell.ch())
+        && is_narrow_icon(cell, FontStyle::Regular)
+    {
+        atlas.ensure_glyph(cell.ch());
+        if atlas.get_glyph(cell.ch()).is_some_and(|g| g.nerd == font::freetype::NerdSymbol::Icon) {
+            return FontStyle::Regular;
+        }
+    }
+    style
+}
+
+fn is_narrow_icon(cell: &terminal::grid::Cell, style: font::lcd_atlas::FontStyle) -> bool {
+    // Japanese fonts draw one-cell symbols such as ① and ※ two cells wide.
+    let symbol = match cell.ch() as u32 {
+        0x2500..=0x259f | 0x2800..=0x28ff => false,
+        0x2000..=0x2bff => true,
+        _ if font::freetype::is_icon_pua(cell.ch()) => style == font::lcd_atlas::FontStyle::Regular,
+        _ => false,
+    };
+    symbol && cell.width == 1 && cell.grapheme.len() == cell.ch().len_utf8()
+        && !is_transition_char(cell.ch())
+}
+
+/// Text-default pictographs outside the BMP are one cell wide and rarely in
+/// text fonts, so they also try the emoji font, fitted into their cell.
+fn uses_emoji_font(cell: &terminal::grid::Cell) -> bool {
+    cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+        || (cell.ch() as u32 >= 0x1F000 && font::emoji::is_emoji(cell.ch()))
 }
 
 // Private-use icons can have a one-cell advance and a two-cell outline.
@@ -452,10 +565,6 @@ fn draw_box_drawing(
     // Line centers - where the middle of the line stroke sits
     let line_cx = (x + (cell_w - t) * 0.5).round() + t * 0.5;
     let line_cy = (y + (cell_h - t) * 0.5).round() + t * 0.5;
-    // Rectangle positions for lines
-    let rect_x = (x + (cell_w - t) * 0.5).round();
-    let rect_y = (y + (cell_h - t) * 0.5).round();
-
     if matches!(ch, '╭' | '╮' | '╰' | '╯') {
         let sx = if matches!(ch, '╭' | '╰') { 1.0 } else { -1.0 };
         let sy = if matches!(ch, '╭' | '╮') { 1.0 } else { -1.0 };
@@ -474,62 +583,9 @@ fn draw_box_drawing(
         return true;
     }
 
-    match ch {
-        '─' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            true
-        }
-        '│' => {
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┌' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
-            true
-        }
-        '┐' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
-            true
-        }
-        '└' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
-            true
-        }
-        '┘' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
-            true
-        }
-        '├' => {
-            tr.push_rect(line_cx, rect_y, x + cell_w - line_cx, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┤' => {
-            tr.push_rect(x, rect_y, line_cx - x, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        '┬' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, line_cy, t, y + cell_h - line_cy, fg, atlas);
-            true
-        }
-        '┴' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, line_cy - y, fg, atlas);
-            true
-        }
-        '┼' => {
-            tr.push_rect(x, rect_y, cell_w, t, fg, atlas);
-            tr.push_rect(rect_x, y, t, cell_h, fg, atlas);
-            true
-        }
-        _ => false,
-    }
+    drawing::box_lines::draw(ch, cell_w, cell_h, atlas.cell_width, t, |dx, dy, w, h| {
+        tr.push_rect(x + dx, y + dy, w, h, fg, atlas);
+    })
 }
 
 fn draw_coverage_row(
@@ -620,87 +676,6 @@ fn draw_powerline_triangle(
             };
             aa_alpha_from_distance(d, AA_WIDTH_SOLID)
         });
-    }
-}
-
-/// Draw powerline triangle outline (E0B1/E0B3).
-///
-/// Renders only the diagonal edges of the triangle shape (not filled).
-///
-/// # Glyph Mapping
-/// - U+E0B1 (▷): Right-pointing outline triangle
-/// - U+E0B3 (◁): Left-pointing outline triangle
-///
-/// # Algorithm
-/// 1. Define triangle vertices: base on one side, tip (apex) on the opposite
-/// 2. For each pixel, compute distance to both diagonal edges
-/// 3. Use minimum distance for anti-aliased rendering
-///
-/// # Triangle Vertices
-/// ```text
-/// Right-pointing (▷):        Left-pointing (◁):
-///       /|                         |\
-///      / |                         | \
-///     /  |  tip at (w, h/2)       |  \  tip at (0, h/2)
-///     \  |                         |  /
-///      \ |                         | /
-///       \|                         |/
-///   base at x=0               base at x=w
-/// ```
-fn draw_powerline_triangle_outline(
-    x: f32,
-    y: f32,
-    cell_w: f32,
-    cell_h: f32,
-    fg: [f32; 4],
-    bg: [f32; 3],
-    atlas: &crate::font::lcd_atlas::LcdGlyphAtlas,
-    tr: &mut crate::gpu::LcdTextRendererInstanced,
-    right: bool,
-) {
-    let w_px = (cell_w - 1.0).max(1.0);
-    let h_px = (cell_h - 1.0).max(1.0);
-    let half = h_px * 0.5;
-
-    // Define triangle vertices: base on one side, tip on the other
-    let (x0, y0, x1, y1, x2, y2) = if right {
-        // Right-pointing: tip at (w, half)
-        (0.5, 0.5, w_px + 0.5, half + 0.5, 0.5, h_px + 0.5)
-    } else {
-        // Left-pointing: tip at (0, half)
-        (w_px + 0.5, 0.5, 0.5, half + 0.5, w_px + 0.5, h_px + 0.5)
-    };
-
-    let ww = w_px as i32 + 1;
-    let hh = h_px as i32 + 1;
-
-    for py in 0..hh {
-        for px in 0..ww {
-            let px_f = px as f32 + 0.5;
-            let py_f = py as f32 + 0.5;
-
-            // Distance to either diagonal edge
-            let d1 = distance_to_segment(px_f, py_f, x0, y0, x1, y1);
-            let d2 = distance_to_segment(px_f, py_f, x2, y2, x1, y1);
-            let d = d1.min(d2);
-
-            // Skip pixels far from the outline
-            if d > OUTLINE_STROKE_HALF + AA_WIDTH_OUTLINE {
-                continue;
-            }
-
-            // Linear falloff from stroke edge
-            let alpha = if d <= OUTLINE_STROKE_HALF {
-                1.0
-            } else {
-                1.0 - (d - OUTLINE_STROKE_HALF) / AA_WIDTH_OUTLINE
-            };
-
-            if alpha > ALPHA_THRESHOLD_OUTLINE {
-                let aa_fg = [fg[0], fg[1], fg[2], fg[3] * alpha];
-                tr.push_rect_with_bg(x + px as f32, y + py as f32, 1.0, 1.0, aa_fg, bg, atlas);
-            }
-        }
     }
 }
 
@@ -983,6 +958,15 @@ fn load_test_font() -> Result<Vec<u8>> {
     font::atlas::load_system_font().map(|data| data.bytes.to_vec())
 }
 
+/// Return freed heap pages to the system without holding up input.
+fn trim_heap() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
+        // SAFETY: glibc owns the allocator and synchronizes its arenas.
+        unsafe { libc::malloc_trim(0); }
+    });
+}
+
 /// Print help message
 fn print_help() {
     println!(
@@ -1134,6 +1118,10 @@ fn test_shaper_mode() -> Result<()> {
     Ok(())
 }
 
+fn rgb_f32((r, g, b): (u8, u8, u8)) -> [f32; 3] {
+    [r, g, b].map(|c| f32::from(c) / 255.0)
+}
+
 fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_w: f32, cell_h: f32) {
     term.set_cell_size(cell_w as u32, cell_h as u32);
     term.set_clipboard_path(&cfg.paths.clipboard_file);
@@ -1143,8 +1131,10 @@ fn configure_terminal(term: &mut terminal::Terminal, cfg: &config::Config, cell_
     );
     let (r, g, b) = cfg.appearance.selection_rgb();
     term.grid.default_colors.selection_bg = [r, g, b].map(|c| (c * 255.0).round() as u8).into();
+    // A pane can stay idle indefinitely after a live palette change.
+    term.refresh_indexed_images();
     term.grid.scroll_on_input = cfg.terminal.scroll_on_input;
-    term.notifications_enabled = cfg.notifications.enabled;
+    term.set_notifications_enabled(cfg.notifications.enabled);
     term.allow_kitty_remote = cfg.security.allow_kitty_remote;
     term.allow_clipboard_read = cfg.security.allow_clipboard_read;
 }
@@ -1233,7 +1223,7 @@ impl Bindings {
                      (Up, &self.pane_up), (Down, &self.pane_down)];
         panes.iter().find(|(_, keys)| key.matches_binding(keys))
             .or_else(|| (!key.mods_alt && !key.mods_super).then(|| {
-                panes.iter().find(|(_, keys)| keys.matches_key(key.keycode, key.keysym))
+                panes.iter().find(|(_, keys)| key.binding_codes().any(|code| keys.matches_key(code, key.keysym)))
             }).flatten())
             .map(|(direction, _)| *direction)
     }
@@ -1371,7 +1361,6 @@ fn write_key(
 }
 
 fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool, shift: bool) {
-    let mut query_edited = false;
     if let Some(ref mut search) = term.search {
         let submitted = search.submitted;
 
@@ -1384,36 +1373,27 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             // Enter: Execute search
             xkbcommon::xkb::keysyms::KEY_Return
             | xkbcommon::xkb::keysyms::KEY_KP_Enter => {
-                if !term.submit_search() { return; }
-                // If in copy mode, end search and move cursor to match position
-                if term.copy_mode.is_some() {
-                    term.copy_mode_goto_current_match();
-                    term.end_search();
-                }
+                term.submit_search();
             }
             xkbcommon::xkb::keysyms::KEY_Up => term.recall_search(true),
             xkbcommon::xkb::keysyms::KEY_Down => term.recall_search(false),
             xkbcommon::xkb::keysyms::KEY_i | xkbcommon::xkb::keysyms::KEY_I if ctrl => {
                 search.ignore_case = !search.ignore_case;
                 search.clear_matches();
-                query_edited = true;
             }
             xkbcommon::xkb::keysyms::KEY_r | xkbcommon::xkb::keysyms::KEY_R if ctrl => {
                 search.regex = !search.regex;
                 search.clear_matches();
-                query_edited = true;
             }
             xkbcommon::xkb::keysyms::KEY_w | xkbcommon::xkb::keysyms::KEY_W if ctrl => {
                 search.whole_word = !search.whole_word;
                 search.clear_matches();
-                query_edited = true;
             }
             // Backspace: Delete one character
             xkbcommon::xkb::keysyms::KEY_BackSpace => {
                 search.query.pop();
                 // Clear matches when query changes
                 search.clear_matches();
-                query_edited = true;
             }
             // n / N: Move between matches (only after search executed)
             xkbcommon::xkb::keysyms::KEY_n | xkbcommon::xkb::keysyms::KEY_N
@@ -1425,13 +1405,9 @@ fn search_key(term: &mut terminal::Terminal, keysym: u32, utf8: &str, ctrl: bool
             _ => {
                 if !utf8.is_empty() && !ctrl {
                     term.append_search_text(utf8);
-                    query_edited = true;
                 }
             }
         }
-    }
-    if query_edited {
-        term.grid.mark_all_dirty();
     }
 }
 
@@ -1484,10 +1460,23 @@ fn apply_ime_events(term: &mut terminal::Terminal, state: &mut input::ime::PaneI
         (!is_root || state.uid.is_some() && state.uid == term.logged_in_uid())
             && term.ime_foreground_allowed(owner)
     };
-    let mut checked = !state.preedit.is_empty() || state.candidates.is_some();
-    if checked && !allowed(term) {
-        reset_pane_ime(term, state, search);
-        return (true, false);
+    let mut checked = false;
+    if !state.preedit.is_empty() || state.candidates.is_some() {
+        // Detect password prompts and foreground switches on every tick.
+        // Only idle repaint checks may skip a fresh process enumeration.
+        let group = term.ime_group();
+        if !state.overlay_checked.is_some_and(|(previous, at)|
+            Some(previous) == group && at.elapsed() < Duration::from_millis(100))
+        {
+            if !allowed(term) {
+                reset_pane_ime(term, state, search);
+                return (true, false);
+            }
+            checked = true;
+            state.overlay_checked = group.map(|id| (id, Instant::now()));
+        }
+    } else {
+        state.overlay_checked = None;
     }
     let mut redraw = false;
     let mut wrote = false;
@@ -1619,7 +1608,9 @@ fn forced_local_bit(button: input::MouseButton) -> u8 {
 }
 
 /// Update text selection range for a configured selection keybind.
-fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) {
+/// Returns whether the highlight changed.
+fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) -> bool {
+    let previous = term.selection;
     let cols = term.grid.cols();
     let rows = term.grid.rows();
     let cur_row = term.grid.cursor_row.saturating_add(term.scroll_offset).min(rows - 1);
@@ -1663,6 +1654,10 @@ fn handle_selection_key(term: &mut terminal::Terminal, movement: SelectionMove) 
             sel.end_col = cols.saturating_sub(1);
         }
     }
+    // At the edge of the view the selection may continue off screen.
+    let moved = term.selection != previous;
+    if moved { term.selection_end_moved(); }
+    moved
 }
 
 /// Truncate a string to fit within `max_cols` display columns.
@@ -1697,11 +1692,30 @@ fn selection_and_titles_use_visible_columns() {
     assert_eq!(truncate_to_width("a👩‍💻bc", 4), "a👩‍💻…");
     assert_eq!(truncate_to_width("a🇯🇵bc", 3), "a…");
     assert_eq!(truncate_to_width("aか\u{3099}bc", 4), "aか\u{3099}…");
-    let mut term = terminal::Terminal::new(6, 5).unwrap();
+    let mut term = terminal::Terminal::for_test(6, 5);
     term.scroll_offset = 2;
     handle_selection_key(&mut term, SelectionMove::End);
     let sel = term.selection.unwrap();
     assert_eq!((sel.anchor_row, sel.end_col), (2, 5));
+}
+
+#[test]
+fn selection_keys_keep_text_outside_the_view() {
+    let mut term = terminal::Terminal::test_with_scrollback(5, 2, 10);
+    for line in ["one", "two", "three", "four"] {
+        for ch in line.chars() { term.grid.put_char(ch); }
+        if line != "four" { term.grid.carriage_return(); term.grid.linefeed(); }
+    }
+    term.scroll_back(1);
+    term.selection = Some(terminal::Selection { anchor_row: 0, anchor_col: 0, end_row: 1, end_col: 4 });
+    term.scroll_back(1);
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    // The highlight already reaches the last visible cell.
+    assert!(!handle_selection_key(&mut term, SelectionMove::End));
+    assert_eq!(term.get_selection_text(), "two\nthree");
+    assert!(handle_selection_key(&mut term, SelectionMove::Up));
+    // The end is now the last cell of the first row, before the anchor.
+    assert_eq!(term.get_selection_text(), "\nt");
 }
 
 /// Consecutive successful swaps with the same scene and edit band.
@@ -1772,18 +1786,6 @@ fn main() -> Result<()> {
     }
     if args.get(1).is_some_and(|arg| arg == "--write-screenshot") {
         return screenshot::write_png(&args[2..]);
-    }
-
-    // `bcon handoff -- CMD...` is a client mode: it never starts the terminal.
-    #[cfg(target_os = "linux")]
-    if args.get(1).map(String::as_str) == Some("handoff") {
-        match handoff::run_client(&args[2..]) {
-            Ok(code) => std::process::exit(code),
-            Err(e) => {
-                eprintln!("bcon handoff: {:#}", e);
-                std::process::exit(1);
-            }
-        }
     }
 
     // --help
@@ -2160,6 +2162,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             } else {
+                // Opening an unowned DRM device can grant master implicitly.
+                let _ = drm_device.drop_master();
                 info!("VT is not active, deferring DRM master acquisition");
             }
         }
@@ -2395,7 +2399,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Create emoji atlas (resolve font name to path if needed)
         let emoji_resolved_path: Option<(String, u32)> = if !cfg.font.emoji.is_empty() {
             let p = std::path::Path::new(&cfg.font.emoji);
-            if p.exists() {
+            if p.is_file() {
                 Some((cfg.font.emoji.clone(), 0))
             } else {
                 // Try resolving as font family name via fontconfig
@@ -2410,7 +2414,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         } else {
             None
-        };
+        }.or_else(|| {
+            font::fontconfig::FontFinder::new().ok()?.find_emoji()
+                .map(|m| (m.path.to_string_lossy().into_owned(), m.index))
+        });
         latency::startup_mark("emoji_lookup");
         // Load symbols/Nerd Font (supports file paths and font names, continue on failure)
         let symbols_font_data: Option<font::fontconfig::FontMatch> = if !cfg.font.symbols.is_empty() {
@@ -2558,6 +2565,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Allocate the retained frame only when a partial repaint can use it.
     let mut fbo: Option<gpu::Fbo> = None;
 
+    let mut virtual_repaint = None;
     let mut pending_initial_modeset = false;
     if initial_drm_master {
         // Ensure we actually hold DRM master before the first modeset.
@@ -2599,10 +2607,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let candidates = drm::output::candidates(&drm_device, &display_config, None,
                     drm::output::Request::Recover, &profiles, &Default::default());
                 let selected = candidates.into_iter()
-                    .find(|next| output.activate(None, next, true, || {}).is_ok());
+                    .find(|next| output.activate(None, next, true, None, || {}).is_ok());
                 egl_context.check_window()?;
                 display_config = selected.ok_or(error)?;
             }
+            // Include a successful fallback mode if the first request failed.
+            virtual_repaint = drm::hotplug::virtual_repaint_deadline(
+                saved_crtcs.last().is_some_and(|saved| saved.changes_resolution(&display_config)),
+                display_config.connector_handle, &last_connector_snapshot);
             info!("Phase 1 initialization complete");
             info!("Phase 1 complete (display active)");
         }
@@ -2619,6 +2631,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Phase 2: Text rendering initialization (FreeType + LCD subpixel)
     info!("Phase 2: fonts & shaders...");
     let gl = renderer.gl();
+
+    let mut text_shaper = font_main.shaping_face(&font_data).map(font::shaper::TextShaper::from_face);
 
     // Create FreeType + LCD subpixel rendering atlas
     info!("Creating FreeType LCD atlas...");
@@ -2638,7 +2652,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     startup.mark("glyph_atlas");
     // Text shaper for ligature support (rustybuzz)
     let mut last_shaping_cursor = None;
-    let mut text_shaper = font::shaper::TextShaper::new(&font_data.bytes, font_data.index);
     if text_shaper.is_some() {
         info!("Text shaper initialized (ligatures enabled)");
     }
@@ -2653,12 +2666,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     }
 
     startup.mark("emoji_atlas");
+    let configure_text = |text: &mut gpu::LcdTextRendererInstanced, cfg: &config::Config| {
+        text.set_subpixel_bgr(subpixel_bgr);
+        text.set_gamma(cfg.font.lcd_gamma);
+        text.set_stem_darkening(cfg.font.lcd_stem_darkening);
+        text.set_contrast(cfg.font.lcd_contrast);
+        text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+    };
     let configure_renderers = |mut r: gpu::Renderers, cfg: &config::Config, rot| {
-        r.text.set_subpixel_bgr(subpixel_bgr);
-        r.text.set_gamma(cfg.font.lcd_gamma);
-        r.text.set_stem_darkening(cfg.font.lcd_stem_darkening);
-        r.text.set_contrast(cfg.font.lcd_contrast);
-        r.text.set_fringe_reduction(cfg.font.lcd_fringe_reduction);
+        configure_text(&mut r.text, cfg);
         r.text.set_rotation(rot);
         r.ui.set_rotation(rot);
         r.image.set_rotation(rot);
@@ -2783,7 +2799,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // Hardware cursor (DRM cursor plane — zero-latency, display controller composited)
     // A modeset can disable the cursor plane. Install it after the commit.
     let create_cursor = |config: &drm::DisplayConfig| {
-        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle);
+        let cursor = drm::HardwareCursor::new(&drm_device, config.crtc_handle, config.rotation);
         if cursor.is_none() {
             warn!("Hardware cursor unavailable, falling back to software cursor");
         }
@@ -2862,7 +2878,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     // SAFETY: the renderer's GL context is current on this thread.
     let mut reclaim_compiler_heap = unsafe { gl.get_parameter_string(glow::RENDERER) }
         .starts_with("llvmpipe");
-    let mut spare_margins_valid = false;
+    // Release the shader compiler once the first screens are up. The copy
+    // pipeline is otherwise compiled at the first partial repaint.
+    let mut compiler_release = Some(Instant::now() + Duration::from_secs(2));
+    let mut blitter = None;
     let mut blit_history = gpu::fbo::BlitHistory::default();
     #[derive(Clone, Copy)]
     struct RowPaint {
@@ -2878,6 +2897,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut compose = input::compose::Compose::default();
     let mut compose_target = None;
     let mut search_keys = std::collections::HashMap::<u32, ImeTarget>::new();
+    // Held modifiers were used by a local shortcut or the pointer.
+    let mut modifier_used = false;
     let mut ime_states = std::collections::HashMap::<ImeTarget, input::ime::PaneIme>::new();
     let mut ime_buses = std::collections::HashMap::<Option<u32>, input::ime::UserBus>::new();
     let mut next_ime_cleanup = Instant::now();
@@ -2887,24 +2908,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut next_master_retry = Instant::now();
     let mut cursor_restore_pending = !initial_drm_master;
     let mut present_retry = None;
-    let mut virtual_repaint = None;
     let mut last_present_warning = None;
-
-    // Display hand-off (`bcon handoff -- CMD`). The socket is always offered so the
-    // client gets a clear error; requests are refused unless we run the VT backend.
-    #[cfg(target_os = "linux")]
-    let handoff_server = target_vt.and_then(|vt| match handoff::HandoffServer::bind(vt) {
-        Ok(s) => {
-            info!("Hand-off socket: {}", handoff::socket_path(vt).display());
-            Some(s)
-        }
-        Err(e) => {
-            warn!("Hand-off disabled (cannot bind socket): {}", e);
-            None
-        }
-    });
-    #[cfg(target_os = "linux")]
-    let mut handoff_active: Option<handoff::ActiveHandoff> = None;
     use drm::output::Request;
     let mut display_request = None;
     let mut previous_output: Option<drm::output::RestoreTarget> = None;
@@ -2924,10 +2928,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     let mut failed_modes = drm::output::FailedModes::default();
 
     // Appearance colors (from config, may be overridden by OSC 10/11)
-    let config_bg = cfg.appearance.background_rgb();
-    let config_cursor = cfg.appearance.cursor_rgb();
-    let config_selection = cfg.appearance.selection_rgb();
-    let config_cursor_opacity = cfg.appearance.cursor_opacity;
+    let mut config_bg = cfg.appearance.background_rgb();
+    let mut ime_enabled = cfg.terminal.ime;
+    let cursor_opacity = |value: f32| if value.is_finite() { value.clamp(0., 1.) } else { 1. };
 
     let mut resume_detector = session::ResumeDetector::default();
     let mut close_login = false;
@@ -3202,14 +3205,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         // Kernel requests us to release the VT.
                         info!("VT release requested");
 
-                        // An external program owns the display. Switching away now
-                        // would leave the other VT without DRM master, so say no.
-                        if handoff_active.is_some() {
-                            info!("VT release refused: display is handed off");
-                            vt_switcher.refuse_release();
-                            continue;
-                        }
-
                         pointer.cancel(term);
                         // Send focus out event to terminal applications.
                         if let Err(e) = term.send_focus_event(false) {
@@ -3336,7 +3331,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         if std::mem::take(&mut close_login) {
             // Explicit close of the last service pane has the same lifetime
             // as logout. Release its PTY and let login close PAM before reuse.
-            tab_mgr.tabs.clear();
+            tab_mgr.close_all();
             drop(login_anchor.take());
             terminal::pty::finish_reaping();
         }
@@ -3358,6 +3353,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     (cell_w as u32, cell_h as u32), cfg.terminal.scrollback_lines, &cfg.terminal.term_env, primary_env, None)?;
                 show_issue(&mut login);
                 configure_terminal(&mut login, &cfg, cell_w, cell_h);
+                available_rect.height = (screen_h as f32 - margin_y * 2.0).max(0.);
+                prev_tab_bar_visible = false;
+                if let Some(buffer) = spare_fbo.take() {
+                    if !egl_context.context_lost() { buffer.destroy(gl); }
+                }
+                spare_expiry = None;
                 tab_mgr.new_tab(login, available_rect);
                 profiles.history.clear();
                 confirmed_outputs.clear();
@@ -3386,6 +3387,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     kb.discard_input();
                 }
                 notification_muted = false;
+                cfg.terminal.ime = ime_enabled;
                 notification_panel_scroll = 0;
                 panel_targets.clear();
                 notification_panel_open = false;
@@ -3431,182 +3433,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
             needs_redraw = true;
         }
-        // ---- Display hand-off ---------------------------------------------------
-        // `bcon handoff -- CMD` asks us to give the display to CMD (mpv's DRM output,
-        // a Qt eglfs browser, ...) and to take it back when CMD exits.
-        #[cfg(target_os = "linux")]
-        if handoff_active.is_none() && restore.master {
-            if let Some(ref server) = handoff_server {
-                if let Some(req) = server.poll(tab_mgr.active_terminal().logged_in_uid()) {
-                    let vt_ok = target_vt.map(drm::is_vt_active).unwrap_or(false);
-                    if seatd_manages_drm {
-                        req.reject("hand-off needs bcon's VT backend (BCON_BACKEND=vt), this one uses libseat");
-                    } else if !vt_ok {
-                        req.reject("bcon's VT is not active");
-                    } else {
-                        // Needs master, so hide the cursor plane first.
-                        if hw_cursor.is_some() {
-                            handoff::hide_hw_cursor(
-                                drm_device.as_raw_fd(),
-                                u32::from(display_config.crtc_handle),
-                            );
-                        }
-                        let released: Result<(), String> = match req.mode {
-                            handoff::HandoffMode::Kms => {
-                                scanout.reset(&drm_device);
-                                drm_device.drop_master().map_err(|e| e.to_string())
-                            }
-                            handoff::HandoffMode::Fb => {
-                                // Keep master; show the boot (fbdev) framebuffer again,
-                                // as shutdown does.
-                                if saved_crtcs.is_empty() {
-                                    Err("no saved boot framebuffer to show".to_string())
-                                } else {
-                                    scanout.reset(&drm_device);
-                                    saved_crtcs.iter().rev()
-                                        .try_for_each(|c| c.restore(&drm_device))
-                                        .map_err(|e| e.to_string())
-                                }
-                            }
-                        };
-                        match released {
-                            Ok(()) => {
-                                info!("handoff: display released ({:?}) to pid {}", req.mode, req.pid);
-                                restore.master = false;
-                                pending_input.clear();
-                                key_owners.clear();
-                                search_keys.clear();
-                                compose.reset();
-                                mouse_mods.ctrl = false;
-                                mouse_mods.shift = false;
-                                pointer.cancel(tab_mgr.active_terminal_mut());
-                                let _ = tab_mgr.active_terminal().send_focus_event(false);
-                                match req.accept() {
-                                    Ok(h) => handoff_active = Some(h),
-                                    Err(e) => {
-                                        // Client vanished before we could answer.
-                                        warn!("handoff: client went away: {}", e);
-                                        if drm_device.set_master().is_ok() {
-                                            restore.master = true;
-                                        }
-                                        scanout.require_modeset();
-                                        cursor_restore_pending = true;
-                                        let _ = tab_mgr.active_terminal().send_focus_event(true);
-                                        needs_redraw = true;
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                warn!("handoff: cannot release display: {}", e);
-                                req.reject(&e);
-                                cursor_restore_pending = true;
-                            }
-                        }
-                        continue 'main_loop;
-                    }
-                }
-            }
-        }
-
-        // While handed off: never render or modeset. Keep draining PTYs (the program's
-        // stdout would block on a full buffer) and watch for the program to finish.
-        #[cfg(target_os = "linux")]
-        if handoff_active.is_some() {
-            let mut reclaimed = false;
-            if let Some(h) = handoff_active.as_mut() {
-                let client_gone = h.poll_client();
-
-                tab_mgr.process_all_pty(false, 0);
-
-                if let Some(ref mut evdev_kb) = evdev_keyboard {
-                    pending_input.clear();
-                    evdev_kb.process_raw_events(&mut pending_input, 0, false, || {
-                        vt_switcher.as_ref().filter(|vt| vt.kernel_input()).and_then(|vt| vt.keyboard_flags())
-                    });
-                    while let Some(event) = pending_input.pop_front() {
-                        let input::evdev::InputEvent::Key(raw) = event else { continue };
-                        if !raw.is_press {
-                            continue;
-                        }
-                        if h.is_stop_key(raw.keycode, raw.mods_ctrl, raw.mods_alt) {
-                            if h.request_stop() {
-                                info!("handoff: stop key pressed, asking the program to stop");
-                            }
-                            continue;
-                        }
-                        if h.input == handoff::InputMode::Pty && !client_gone {
-                            let t = tab_mgr.active_terminal_mut();
-                            let sym = xkbcommon::xkb::Keysym::new(raw.keysym);
-                            let kb_config = input::KeyboardConfig {
-                                application_cursor_keys: t.grid.modes.application_cursor_keys,
-                                modify_other_keys: t.grid.keyboard.modify_other_keys,
-                                kitty_flags: t.grid.keyboard.kitty_flags,
-                                key_action: raw.action,
-                                mods_super: raw.mods_super,
-                                alternate: raw.alternate,
-                                application_keypad: t.grid.modes.application_keypad,
-                                delete_sends_del: t.grid.modes.delete_sends_del,
-                                backarrow_sends_bs: t.grid.modes.backarrow_sends_bs,
-                                linefeed_newline: t.grid.modes.linefeed_newline,
-                            };
-                            let bytes = input::keysym_to_bytes_with_mods(
-                                sym,
-                                &raw.utf8,
-                                raw.mods_ctrl,
-                                raw.mods_alt,
-                                raw.mods_shift,
-                                &kb_config,
-                            );
-                            if !bytes.is_empty() {
-                                let _ = t.write_to_pty(&bytes);
-                            }
-                        }
-                    }
-                }
-
-                if client_gone {
-                    // The program has exited (or died): take the display back. SET_MASTER
-                    // is a no-op in `fb` mode, where we never dropped it.
-                    match drm_device.set_master() {
-                        Ok(()) => reclaimed = true,
-                        Err(e) => {
-                            log::debug!("handoff: cannot retake master yet: {}", e);
-                            h.escalate();
-                        }
-                    }
-                }
-            }
-
-            if reclaimed {
-                handoff_active = None;
-                restore.master = true;
-                info!("handoff: display reclaimed");
-
-                // The program may have changed the VT mode, keyboard mode or CRTC.
-                if let Some(ref mut vt_switcher) = vt_switcher {
-                    vt_switcher.reassert();
-                }
-                if let Some(ref mut evdev) = evdev_keyboard {
-                    evdev.resume();
-                    evdev.reset_transient_input();
-                }
-                mouse_mods.ctrl = false;
-                mouse_mods.shift = false;
-                scanout.require_modeset();
-                cursor_restore_pending = true;
-                for tab in tab_mgr.tabs.iter_mut() {
-                    for pane in tab.panes.values_mut() {
-                        pane.terminal.mark_all_dirty();
-                    }
-                }
-                let _ = tab_mgr.active_terminal().send_focus_event(true);
-                needs_redraw = true;
-            }
-
-            std::thread::sleep(Duration::from_millis(8));
-            continue 'main_loop;
-        }
-
         // Skip most processing if we don't have DRM master (VT switched away)
         if !restore.master {
             virtual_repaint = None;
@@ -3663,7 +3489,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     until = now;
                 }
             }
-            wait_for_activity(&mut idle_fds, until);
+            wait_for_terminals(&mut idle_fds, until, &tab_mgr);
             if drm::shutdown_requested() {
                 info!("Shutdown signal received while display unavailable, exiting...");
                 break;
@@ -3698,9 +3524,10 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             } = configure_renderers(programs, &cfg, display_config.rotation);
             emoji_atlas.forget_texture();
             fbo = None;
+            blitter = None;
+            compiler_release = Some(Instant::now() + Duration::from_secs(2));
             spare_fbo = None;
             spare_expiry = None;
-            spare_margins_valid = false;
             blit_history = Default::default();
             previous_layout.clear();
             previous_background = None;
@@ -3733,7 +3560,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             mouse_hidden = !pointer_present;
             idle_hidden = false;
             last_pointer_activity = Instant::now();
-            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle); }
+            if hw_cursor.is_none() { hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation); }
             if pointer_present {
                 let pos = display_config.cursor_position(mouse_x, mouse_y);
                 if !drm::HardwareCursor::position(&mut hw_cursor, pos, true) { needs_redraw = true; }
@@ -3806,13 +3633,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 bindings = Bindings::new(&new_cfg.keybinds);
                 if let Some(kb) = &mut evdev_keyboard {
                     kb.display_keys.configure(&new_cfg.keybinds);
+                    kb.reload(&new_cfg.keyboard, &new_cfg.mouse);
                 }
                 for tab in &mut tab_mgr.tabs {
                     for pane in tab.panes.values_mut() {
-                        pane.terminal.grid.scroll_on_input = new_cfg.terminal.scroll_on_input;
-                        pane.terminal.notifications_enabled = new_cfg.notifications.enabled;
-                        pane.terminal.allow_kitty_remote = new_cfg.security.allow_kitty_remote;
-                        pane.terminal.allow_clipboard_read = new_cfg.security.allow_clipboard_read;
+                        configure_terminal(&mut pane.terminal, &new_cfg, cell_w, cell_h);
+                        pane.terminal.grid.mark_all_dirty();
                     }
                 }
 
@@ -3824,7 +3650,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     warn!("Display profiles changed. Restart bcon to apply.");
                 }
                 profiles.settings.prefer_external = new_cfg.display.prefer_external;
+                configure_text(&mut text_renderer, &new_cfg);
+                config_bg = new_cfg.appearance.background_rgb();
+                previous_background = None;
                 cfg = new_cfg;
+                ime_enabled = cfg.terminal.ime;
 
                 let title = if warnings > 0 { "Config reloaded with warnings" } else { "Config reloaded" };
                 let body = if restart_display { "Restart for display changes" }
@@ -3853,12 +3683,14 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             || probe_retry.is_some_and(|when| Instant::now() >= when)
             || output_retry.is_some_and(|when| Instant::now() >= when)
         {
-            let probe = || drm::hotplug::probe(&drm_device, &last_connector_snapshot);
-            if let Ok((mut snapshot, mut unreadable)) = probe().or_else(|_| probe()) {
+            // A change notification already reflects the kernel probe. Keep
+            // explicit requests and recovery retries able to refresh stale modes.
+            let probe = |force| drm::hotplug::probe(&drm_device, &last_connector_snapshot, force);
+            if let Ok((mut snapshot, mut unreadable)) = probe(!hotplug).or_else(|_| probe(true)) {
                 if snapshot.iter().any(|s| s.connected && !s.has_edid()
                     && last_connector_snapshot.iter().any(|old| old.handle == s.handle && old.has_edid()))
                 {
-                    if let Ok(fresh) = probe() { (snapshot, unreadable) = fresh; }
+                    if let Ok(fresh) = probe(true) { (snapshot, unreadable) = fresh; }
                 }
                 verified = true;
                 uncertain = unreadable;
@@ -4002,7 +3834,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             h == next.connector_handle && drm::hotplug::same_timing(&mode, &next.mode)
                                 && rotation == next.rotation && features == safe
                         });
-                    output.activate(old, next, safe, || {
+                    output.activate(old, next, safe, blitter.as_ref(), || {
                         if preview {
                             draw_trial(next, 15);
                         }
@@ -4050,13 +3882,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     pointer.cancel(term);
                     if let Some(kb) = &mut evdev_keyboard { kb.cancel_gesture(); }
                     display_config = next;
-                    // A virtual display can still be resizing when KMS accepts
-                    // the first flip after a modeset. Present again once, even
-                    // for an idle terminal, without delaying input or that flip.
-                    virtual_repaint = (restoring_output && last_connector_snapshot.iter().any(|s| {
-                        s.handle == display_config.connector_handle
-                            && s.interface == ::drm::control::connector::Interface::Virtual
-                    })).then(|| Instant::now() + Duration::from_millis(200));
+                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(restoring_output,
+                        display_config.connector_handle, &last_connector_snapshot);
                     if preview || trial_until.is_some() || output_retry.is_some() || restoring_output {
                         input_since = latency::monotonic_usec().unwrap_or(0);
                         pending_input.retain(|event| matches!(event, input::evdev::InputEvent::Key(k)
@@ -4101,7 +3928,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if let Some(buffer) = spare_fbo.take() { buffer.destroy(gl); }
                     reuse_scroll = u64::from(display_config.width) * u64::from(display_config.height) <= 2 * 1024 * 1024;
                     spare_expiry = None;
-                    spare_margins_valid = false;
                     blit_history = Default::default();
                     previous_layout.clear();
                     previous_background = None;
@@ -4114,7 +3940,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     mouse_hidden = !pointer_present;
                     idle_hidden = false;
                     last_pointer_activity = Instant::now();
-                    hw_cursor = drm::HardwareCursor::new(&drm_device,display_config.crtc_handle);
+                    hw_cursor = drm::HardwareCursor::new(&drm_device, display_config.crtc_handle, display_config.rotation);
                     if pointer_present {
                         let pos = display_config.cursor_position(mouse_x, mouse_y);
                         drm::HardwareCursor::position(&mut hw_cursor, pos, false);
@@ -4333,11 +4159,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             let pane_ime = ime_states.get(&ime_target).and_then(|state| {
-                state.client.as_ref().filter(|client| !client.disconnected()
-                    && (!is_root || state.uid.is_some()))
+                // A disconnected client rejects the key. It then waits until
+                // the keys returned by the input method have been applied.
+                state.client.as_ref().filter(|_| !is_root || state.uid.is_some())
             });
             if let Some(client) = pane_ime { client.set_focus(true); }
-            let local_composition = pane_ime.is_none() && (search || term.grid.keyboard.kitty_flags == 0);
+            let local_composition = pane_ime.is_none();
             if compose_target != Some(ime_target) || !local_composition || trial_until.is_some() || blind {
                 compose.reset();
             }
@@ -4445,7 +4272,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if k.keycode == close.key { close.released = true; }
                         }
                         InputEvent::Key(k) if input::is_modifier_keysym(k.keysym)
-                            || bindings.close_tab.matches(k.mods_ctrl, k.mods_shift, k.mods_alt, k.keycode, k.keysym) => {}
+                            || k.matches_binding(&bindings.close_tab) => {}
                         InputEvent::Mouse(input::MouseEvent::Move { .. }
                             | input::MouseEvent::ButtonRelease { .. }) => {}
                         _ => {
@@ -4458,6 +4285,24 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             }
                         }
                     }
+                }
+                match &event {
+                    input::evdev::InputEvent::Key(raw) if !input::is_modifier_keysym(raw.keysym) =>
+                        modifier_used |= raw.is_press,
+                    input::evdev::InputEvent::Key(raw) if raw.action == input::KeyAction::Press =>
+                        modifier_used = false,
+                    // Fcitx takes a modifier press and release with nothing in
+                    // between for a tap, and Shift alone toggles the input method.
+                    input::evdev::InputEvent::Key(raw) if modifier_used && !raw.is_press => {
+                        if pane_ime.is_some_and(|ic| !ic.send_key(&raw.other_release())) {
+                            pending_input.push_front(event);
+                            break;
+                        }
+                        modifier_used = false;
+                    }
+                    input::evdev::InputEvent::Mouse(input::MouseEvent::ButtonPress { .. }
+                        | input::MouseEvent::Scroll { .. }) => modifier_used = true,
+                    _ => {}
                 }
                 if let input::evdev::InputEvent::Key(ref raw) = event {
                     if raw.action == input::KeyAction::Press {
@@ -4677,9 +4522,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if previous || raw.matches_binding(&bindings.next_prompt) {
                         let offset = term.grid.prompt_offset(term.scroll_offset, previous);
                         if offset != term.scroll_offset {
-                            term.scroll_offset = offset;
+                            term.move_view(offset);
                             term.clear_selection();
-                            term.mark_all_dirty();
                             needs_redraw = true;
                         }
                         continue;
@@ -4687,11 +4531,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // Scroll up (configurable)
                     if raw.matches_binding(&bindings.scroll_up) {
                         needs_redraw |= term.scroll_back((term.grid.rows() / 2).max(1));
+                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         continue;
                     }
                     // Scroll down (configurable)
                     if raw.matches_binding(&bindings.scroll_down) {
                         needs_redraw |= term.scroll_forward((term.grid.rows() / 2).max(1));
+                        if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         continue;
                     }
 
@@ -4722,7 +4568,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     if raw.matches_binding(&bindings.copy_last_output) {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         if let Some(text) = term.last_output_text() {
-                            term.set_clipboard(&text);
+                            term.set_clipboard(text);
                         }
                         continue;
                     }
@@ -4775,13 +4621,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     // an independent login prompt without a verified VT.
                     // These drop `term` before accessing tab_mgr, then `continue 'main_loop`
 
-                    if raw.matches_binding(&bindings.split_right) {
+                    let split = if raw.matches_binding(&bindings.split_right) {
+                        Some(pane::Direction::Horizontal)
+                    } else if raw.matches_binding(&bindings.split_down) {
+                        Some(pane::Direction::Vertical)
+                    } else {
+                        None
+                    };
+                    if let Some(direction) = split {
                         if raw.action == input::KeyAction::Repeat { continue; }
                         let user = term.pane_user(cfg.terminal.inherit_cwd);
                         if persistent_login && user.is_none() { continue; }
                         let share = user.is_some() || !is_root;
                         let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Horizontal, cell_w, cell_h) else {
+                        let Some(rect) = tab_mgr.active_tab().split_rect(direction, cell_w, cell_h) else {
                             continue 'main_loop;
                         };
                         let size = ((rect.width / cell_w).floor().max(1.) as usize,
@@ -4790,30 +4643,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
                         if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
                             new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Horizontal, share, available_rect, cell_w, cell_h);
-                        }
-                        for pane in tab_mgr.active_tab_mut().panes.values_mut() {
-                            pane.terminal.mark_all_dirty();
-                        }
-                        needs_redraw = true;
-                        continue 'main_loop;
-                    }
-                    if raw.matches_binding(&bindings.split_down) {
-                        if raw.action == input::KeyAction::Repeat { continue; }
-                        let user = term.pane_user(cfg.terminal.inherit_cwd);
-                        if persistent_login && user.is_none() { continue; }
-                        let share = user.is_some() || !is_root;
-                        let _ = term;
-                        let Some(rect) = tab_mgr.active_tab().split_rect(pane::Direction::Vertical, cell_w, cell_h) else {
-                            continue 'main_loop;
-                        };
-                        let size = ((rect.width / cell_w).floor().max(1.) as usize,
-                                    (rect.height / cell_h).floor().max(1.) as usize);
-                        let new_term = terminal::Terminal::spawn(size, (cell_w as u32, cell_h as u32),
-                            cfg.terminal.scrollback_lines, &cfg.terminal.term_env, &extra_env, user);
-                        if let Ok(new_term) = new_term.inspect_err(|e| warn!("Cannot open pane: {e:#}")) {
-                            new_term_setup(&cfg, &mut tab_mgr, new_term,
-                                pane::Direction::Vertical, share, available_rect, cell_w, cell_h);
+                                direction, share, available_rect, cell_w, cell_h);
                         }
                         for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                             pane.terminal.mark_all_dirty();
@@ -5240,9 +5070,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     };
 
                     if let Some(movement) = selection_move {
-                        let previous = term.selection;
-                        handle_selection_key(term, movement);
-                        needs_redraw |= term.selection != previous;
+                        needs_redraw |= handle_selection_key(term, movement);
                         continue;
                     }
 
@@ -5277,6 +5105,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         echo_wait_until.get_or_insert_with(|| Instant::now() + Duration::from_millis(ECHO_GRACE_MS));
                     }
                     key_owners.insert(raw.keycode, current_active_pid);
+                    modifier_used = false;
                     continue;
                 }
 
@@ -5708,8 +5537,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             if top != term.scroll_offset || (clipped * cell_h as f64).round()
                                 != (next * cell_h as f64).round()
                             {
-                                term.scroll_offset = top;
-                                term.mark_all_dirty();
+                                term.move_view(top);
                                 needs_redraw = true;
                             }
                             history_slide = (next > 0.0).then_some(HistorySlide {
@@ -5749,6 +5577,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         } else if steps != 0 {
                             needs_redraw |= if steps > 0 { term.scroll_forward(steps as usize) }
                                 else { term.scroll_back(steps.unsigned_abs() as usize) };
+                            // A drag keeps its anchor even after it leaves the view.
+                            if let Some(drag) = &pointer.drag { term.project_drag(&drag.selection); }
                         }
                         term = tab_mgr.active_terminal_mut();
                     }
@@ -5815,9 +5645,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         }
         let ime_target = (current_active_pid, term.search_generation());
-        let state = ime_states.entry(ime_target).or_default();
-        if cfg.terminal.ime && state.client.is_none() && pending_ime.is_none()
-            && state.next_attempt.is_none_or(|t| Instant::now() >= t) {
+        if let Some(state) = cfg.terminal.ime.then(|| ime_states.entry(ime_target).or_default()).filter(|state|
+            state.client.is_none() && pending_ime.is_none()
+            && state.next_attempt.is_none_or(|t| Instant::now() >= t)) {
             let uid = if is_root { term.logged_in_uid() } else { None };
             let retry = state.next_attempt.is_some();
             state.next_attempt = Some(Instant::now() + Duration::from_secs(if is_root && uid.is_none() { 1 } else { 5 }));
@@ -5856,7 +5686,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 .filter_map(|p| p.terminal.logged_in_uid()).collect();
             ime_buses.retain(|uid,_| uid.is_some_and(|u| owners.contains(&u)));
         }
-        let overlay = ime_states.entry((current_active_pid, tab_mgr.active_terminal().search_generation())).or_default();
+        let empty_overlay = input::ime::PaneIme::default();
+        let overlay = ime_states.get(&(current_active_pid, tab_mgr.active_terminal().search_generation()))
+            .unwrap_or(&empty_overlay);
         let preedit = &overlay.preedit;
         let candidate_state = &overlay.candidates;
 
@@ -6023,8 +5855,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 None => owner.and_then(|id| tab.panes.get(&id))
                     .map(|pane| pane.terminal.grid.pointer_shape()).unwrap_or_default(),
             };
-            let physical_shape = shape.for_cursor_plane(display_config.rotation);
-            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != physical_shape && !cursor.set_shape(physical_shape)) {
+            if hw_cursor.as_mut().is_some_and(|cursor| cursor.shape != shape && !cursor.set_shape(shape)) {
                 hw_cursor = None;
                 needs_redraw = true;
             }
@@ -6055,8 +5886,13 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             present_retry = None;
             needs_redraw = true;
         }
+        scanout.release_idle_video();
         if scanout.deadline().is_some() {
-            scanout.dispatch(&drm_device, &display_config, || vt_switcher.as_ref().is_none_or(|vt| vt.is_focused()));
+            scanout.dispatch(&drm_device, &display_config, || {
+                #[cfg(all(target_os = "linux", feature = "seatd"))]
+                if let Some(seat) = &seat_session { return seat.borrow().is_active(); }
+                vt_switcher.as_ref().is_none_or(|vt| vt.is_focused())
+            });
             if scanout.deadline().is_none() {
                 needs_redraw |= scanout.recovering();
                 if !display_paused && scanout.normal_route()
@@ -6158,8 +5994,16 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     buffer.destroy(gl);
                     info!("Released idle scroll framebuffer");
                 }
-                spare_margins_valid = false;
                 spare_expiry = None;
+            }
+            if !needs_redraw && !display_paused && restore.master && scanout.deadline().is_none()
+                && present_retry.is_none() && compiler_release.is_some_and(|at| Instant::now() >= at)
+            {
+                compiler_release = None;
+                blitter = fbo.as_ref().map(|buffer| Rc::clone(buffer.blitter()))
+                    .or_else(|| gpu::Blitter::new(gl).inspect_err(|e| warn!("Screen copy unavailable: {e:#}")).ok());
+                egl_context.release_shader_compiler();
+                trim_heap();
             }
             idle_fds.clear();
             if scanout.deadline().is_some() {
@@ -6226,11 +6070,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if ime_timer || screenshot_timer || !pending_input.is_empty() {
                 deadline = deadline.min(now + Duration::from_millis(8));
             }
-            wait_for_activity_or_exit(&mut idle_fds, deadline, |fd| {
-                tab_mgr.tabs.iter().flat_map(|tab| tab.panes.values()).any(|pane| {
-                    (pane.terminal.output_fd() == fd || pane.terminal.pty_fd() == fd) && pane.terminal.finished()
-                })
-            });
+            wait_for_terminals(&mut idle_fds, deadline, &tab_mgr);
             continue;
         }
         // A full PTY can stall the writer while the driver is busy. Drain
@@ -6423,7 +6263,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         } else {
             let buffer = match &mut fbo {
                 Some(buffer) => buffer,
-                None => match gpu::Fbo::new(gl, display_config.width, display_config.height) {
+                None => match gpu::Fbo::new_with(gl, display_config.width, display_config.height, blitter.as_ref()) {
                     Ok(buffer) => fbo.insert(buffer),
                     Err(e) => {
                         warn!("Display buffer unavailable, retrying with a tested surface: {e:#}");
@@ -6482,9 +6322,6 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             && term.scroll_offset == 0 && !term.is_synchronized_update()
             && term.selection.is_none() && term.search.is_none() && term.copy_mode.is_none()
             && term.grid.image_placements.is_empty();
-        // After the first copy each buffer has the same untouched margins.
-        // Reset on any change that could place other content there.
-        if full_clear || !track_scroll { spare_margins_valid = false; }
         let shift = if track_scroll && !full_clear { term.grid.plan_scroll_copy() } else { 0 };
         if shift > 0 {
             let cached = retained.as_deref_mut().expect("scroll copy requires a retained frame");
@@ -6499,17 +6336,18 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 }
             }
             if let Some(dst) = &mut spare_fbo {
-                if !spare_margins_valid {
-                    dst.clear(gl, canvas_bg.0, canvas_bg.1, canvas_bg.2, 1.0);
-                    spare_margins_valid = true;
-                }
                 dst.copy_rows_up(gl, cached, margin_y as i32, term.grid.rows() as i32 * cell_h as i32,
-                                 shift as i32 * cell_h as i32);
+                                 shift as i32 * cell_h as i32, canvas_bg);
                 std::mem::swap(dst, cached);
-                term.grid.scroll_copied();
+                term.grid.scroll_copied(shift);
                 spare_expiry = Some(Instant::now() + Duration::from_secs(30));
             }
         }
+
+        if !direct_frame {
+            for pane in tab_mgr.active_tab_mut().panes.values_mut() { pane.terminal.grid.spread_overhang(); }
+        }
+        let term = tab_mgr.active_terminal();
 
         // Restrict the final retained texture copy only on a stable text
         // surface. Scroll copies move the whole grid, not just the new rows.
@@ -6607,9 +6445,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             // LCD filtering and italic bearings can extend past the first
             // and last columns. Erase those fringes with the affected rows.
             // A split pane must never clear its neighbour's pixels.
+            // Accents and descenders do the same above and below the grid.
+            let (mut above, mut below) = (0.0, 0.0);
             if !multi_pane {
-                rect.x = 0.0;
-                rect.width = screen_w as f32;
+                above = rect.y;
+                below = screen_h as f32 - rect.y - grid.rows() as f32 * cell_h;
+                rect = pane::PaneRect::new(0.0, 0.0, screen_w as f32, screen_h as f32);
             }
             if partial_render {
                 let mut rows = grid.dirty_row_indices().peekable();
@@ -6617,7 +6458,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let first = rows.next()?;
                     let mut end = first + 1;
                     while rows.next_if_eq(&end).is_some() { end += 1; }
-                    Some((rect.x, rect.y + first as f32 * cell_h, rect.width, (end - first) as f32 * cell_h))
+                    let mut top = pane.rect.y + first as f32 * cell_h;
+                    let mut height = (end - first) as f32 * cell_h;
+                    if first == 0 { top -= above; height += above; }
+                    if end == grid.rows() { height += below; }
+                    Some((rect.x, top, rect.width, height))
                 });
                 fbo.clear_regions(gl, bands, display_config.rotation, bg_color);
             } else {
@@ -6629,6 +6474,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         text_renderer.set_bg_color(bg_color.0, bg_color.1, bg_color.2);
         emoji_renderer.begin();
         curly_renderer.begin();
+        let line_h = decoration_height(cell_h);
 
         // Effective foreground color: OSC 10 > config > hardcoded white
         let default_fg = [fg_color.0, fg_color.1, fg_color.2, 1.0];
@@ -6679,7 +6525,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Selection is blended into background here (not in separate pass)
         // This ensures LCD compositing uses exact same color as rendered background
         let (selection_color, selection_alpha) = grid.colors.selection_bg.map_or(
-            ([config_selection.0, config_selection.1, config_selection.2], 0.35_f32),
+            (rgb_f32(grid.default_colors.selection_bg), 0.35_f32),
             |(r, g, b)| ([r, g, b].map(|c| c as f32 / 255.0), 1.0),
         );
 
@@ -6756,7 +6602,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 // would show through, causing visual artifacts (vertical lines)
                 let first_ch = cell.grapheme.chars().next().unwrap_or(' ');
                 let is_transition = is_transition_char(first_ch)
-                    && !cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                    && ink_visible(cell.attrs, text_blink_visible);
 
                 // For transition characters: flush current run and skip this cell
                 // The background will be handled specially in Pass 2
@@ -6933,14 +6779,17 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !repaint_row(row) {
                 continue;
             }
+            grid.note_overhang(row, false);
+            let row_start = text_renderer.instance_count();
 
             // A plain row has no decorations or image placeholders. Background,
             // selection and search highlights were drawn in earlier passes.
             // Keep shaping the complete line for ligatures, but skip trailing
             // spaces in the glyph loop and skip blank lines entirely.
             let Some(source) = grid.display_row(row, term.scroll_offset) else { continue };
+            let source = source.clipped(max_cols);
             let plain = source.ascii();
-            let glyph_cols = plain.map_or(max_cols, |bytes| bytes.trim_ascii_end().len());
+            let glyph_cols = plain.map_or(source.len(), |bytes| bytes.trim_ascii_end().len());
             if glyph_cols == 0 { continue; }
 
             // Pre-compute selection range for this row (avoids per-cell normalized() call)
@@ -6960,7 +6809,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 && term.copy_mode.is_none() && grid.cursor_row == row)
                 .then_some(grid.cursor_col);
             let shaped_map = text_shaper.as_mut().map(|shaper| {
-                shaper.shape_row(source, cursor_col, row_selection, &row_search_matches)
+                shaper.shape_render_row(source, cursor_col, row_selection, &row_search_matches, Some(&mut glyph_atlas))
             });
             // Compact ASCII has uniform colors and no decorations. Submit
             // shaped glyphs directly until a font fallback is required.
@@ -6980,7 +6829,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         text_renderer.push_glyph_with_info(&info, x, baseline, default_fg, plain_bg, plain_mix);
                         first_col += sg.cell_span as usize;
                     }
-                    if first_col >= glyph_cols { continue; }
+                    // A fully shaped ASCII row skips both loops below but
+                    // still needs overhang tracking (e.g. the Consolas pipe).
                 }
             }
 
@@ -6997,20 +6847,647 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     effective_fg(&cell.fg)
                 }
             };
+            // Match the selection and search colors already painted behind the text.
+            let highlighted_bg = |col: usize, mut bg_rgba: [f32; 4]| {
+                // Selection highlight - LCD compositing uses same blend as Pass 1
+                if let Some((sel_start, sel_end)) = row_selection {
+                    if col >= sel_start && col < sel_end {
+                        let a = selection_alpha;
+                        bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);
+                        bg_rgba[1] = selection_color[1] * a + bg_rgba[1] * (1.0 - a);
+                        bg_rgba[2] = selection_color[2] * a + bg_rgba[2] * (1.0 - a);
+                    }
+                }
+                // Search highlight - blend in sRGB space to match GPU blending
+                if !row_search_matches.is_empty() {
+                    for &(start_col, end_col, match_idx) in &row_search_matches {
+                        if col >= start_col && col < end_col.min(grid.cols()) {
+                            let is_current = current_match_idx == Some(match_idx);
+                            let hl_color = if is_current {
+                                [1.0, 0.6, 0.0, 0.5] // Orange
+                            } else {
+                                [1.0, 1.0, 0.0, 0.3] // Yellow
+                            };
+                            let a = hl_color[3];
+                            // Blend in sRGB space (matches GPU's default blend mode)
+                            bg_rgba[0] = hl_color[0] * a + bg_rgba[0] * (1.0 - a);
+                            bg_rgba[1] = hl_color[1] * a + bg_rgba[1] * (1.0 - a);
+                            bg_rgba[2] = hl_color[2] * a + bg_rgba[2] * (1.0 - a);
+                            break;
+                        }
+                    }
+                }
+                [bg_rgba[0], bg_rgba[1], bg_rgba[2]]
+            };
+            let dim = |cell: &terminal::grid::Cell, col: usize, fg: [f32; 4]| {
+                if !cell.attrs.contains(terminal::grid::CellAttrs::DIM) { return fg; }
+                let bg = if cell.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                    effective_fg(&cell.fg)
+                } else {
+                    effective_bg(&cell.bg)
+                };
+                let [r, g, b] = highlighted_bg(col, bg);
+                faint(fg, [r, g, b, 1.0])
+            };
             let underline_rgba = |cell: &terminal::grid::Cell, col: usize| -> Option<[f32; 4]> {
                 use terminal::grid::CellAttrs;
                 if cell.attrs.contains(CellAttrs::HIDDEN) {
                     return None;
                 }
-                let mut color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
+                let color = cell.underline_color.map(|c| grid.color_to_rgba(&c, true)).unwrap_or_else(|| {
                     foreground_at(cell, col)
                 });
-                if cell.attrs.contains(CellAttrs::DIM) {
-                    color = [color[0] * 0.5, color[1] * 0.5, color[2] * 0.5, color[3]];
-                }
-                Some(color)
+                Some(dim(cell, col, color))
             };
-            // The background pass already located the first decorated cell.
+
+            // Combined into single loop to reduce grid traversals
+            // Track ligature continuation columns to skip glyph drawing
+            let mut ligature_skip_until: usize = 0;
+            // The placeholder cell directly to the left, for inheritance
+            let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
+            for col in first_col..glyph_cols {
+                let cell = term.display_cell(row, col);
+                if cell.width == 0 {
+                    continue;
+                }
+
+                // SGR 8 leaves only the background, including under a
+                // selection or search tint. Do not paint a glyph mask.
+                if !ink_visible(cell.attrs, text_blink_visible) {
+                    continue;
+                }
+
+                // Skip glyph drawing for ligature continuation cells
+                // (decorations like overline/strikethrough are still drawn below)
+                let in_ligature_continuation = col < ligature_skip_until;
+
+                let x = margin_x + col as f32 * cell_w;
+                let y = margin_y + row as f32 * cell_h;
+
+                // Width of cell in pixels (wide chars occupy 2 cells)
+                let cell_pixel_w = cell.width as f32 * cell_w;
+
+                // Check INVERSE for decorations
+                let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
+
+                // Transition cells paint a background in the glyph pass.
+                // Defer their overlines until after that background.
+                let overline = cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE);
+                if overline && !is_transition_char(cell.ch()) {
+                    let fg = dim(cell, col, foreground_at(cell, col));
+                    text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
+                }
+
+                // Strikethrough: deferred to after glyph rendering (drawn on top of text)
+
+                let grapheme = &cell.grapheme;
+                let first_ch = grapheme.chars().next().unwrap_or(' ');
+
+                // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
+                if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
+                    let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
+                    let placeholder = terminal::grid::PlaceholderCell::decode(cell, left);
+                    left_placeholder = Some((col, placeholder));
+                    let image_id = placeholder.image_id();
+                    let placement_id = placeholder.placement_id();
+
+                    // Find the image and draw the appropriate tile
+                    if let Some(image) = term.images.get(image_id).filter(|_| image_id > 0) {
+                        let key = gpu::image_key(render_pane_id.0, image_id);
+                        let virtual_placement = grid.image_placements.iter().find(|p| {
+                            p.id == image_id && p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
+                        });
+                        if let Some(p) = virtual_placement {
+                            if let Some(([dx, dy, w, h], [u0, v0, u1, v1])) = terminal::grid::placeholder_tile(
+                                (image.width, image.height),
+                                (p.width_cells as u32, p.height_cells as u32),
+                                (placeholder.row, placeholder.col),
+                                (cell_w, cell_h),
+                            ) {
+                                image.placeholder_visible.set(true);
+                                PlaceholderTile {
+                                    key, placement: p.placement_id,
+                                    rect: [x + dx, y + dy, w, h],
+                                    uv: (u0, v0, u1, v1),
+                                }.append_to(&mut placeholder_tiles);
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                'cell_ink: {
+                    if grapheme.is_empty() || grapheme == " " || in_ligature_continuation {
+                        break 'cell_ink;
+                    }
+                    // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
+                    let fg = dim(cell, col, foreground_at(cell, col));
+
+                    let bg_rgba = if is_inverse {
+                        effective_fg(&cell.fg)
+                    } else {
+                        effective_bg(&cell.bg)
+                    };
+
+                    let bg = highlighted_bg(col, bg_rgba);
+                    let first_char = cell.ch();
+
+                    // Use the final cell background for antialiased corners.
+                    if ('─'..='╿').contains(&first_char)
+                        && draw_box_drawing(
+                            first_char, x, y, cell_pixel_w, cell_h, fg, bg,
+                            &glyph_atlas, &mut text_renderer,
+                        )
+                    {
+                        break 'cell_ink;
+                    }
+
+                    // Half-block and Powerline characters: draw as pixel-perfect rectangles
+                    // This prevents visible lines caused by font glyph antialiasing
+                    let cp = first_char as u32;
+                    if is_transition_char(first_char) {
+                        let cell_pixel_w = cell.width as f32 * cell_w;
+                        let is_powerline = constants::is_powerline(cp);
+                        let is_block_element = constants::is_block_element(cp);
+
+                        // Draw per-cell background for block elements (Pass1 skipped)
+                        // Block elements need explicit background to fill the "empty" portion
+                        if is_powerline || is_block_element {
+                            text_renderer.push_rect(
+                                x,
+                                y,
+                                cell_pixel_w,
+                                cell_h,
+                                [bg[0], bg[1], bg[2], 1.0],
+                                &glyph_atlas,
+                            );
+                        }
+
+                        // For transition characters: use programmatic draw or glyph fallback
+                        match cp {
+                            constants::SEXTANT_START..=constants::SEXTANT_END => {
+                                drawing::geometry::sextant(cp, cell_pixel_w, cell_h, |dx, dy, w, h| {
+                                    text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
+                                });
+                            }
+                            0x2580..=0x2590 | 0x2594..=0x2595 => {
+                                let (dx, dy, w, h) = drawing::geometry::block_strip(cp, cell_pixel_w, cell_h);
+                                text_renderer.push_rect(x + dx, y + dy, w, h, fg, &glyph_atlas);
+                            }
+
+                            // Shade blocks
+                            0x2591 => {
+                                // ░ Light shade (25%) - draw with reduced alpha
+                                let shade_fg = [fg[0], fg[1], fg[2], 0.25];
+                                text_renderer.push_rect_with_bg(
+                                    x,
+                                    y,
+                                    cell_pixel_w,
+                                    cell_h,
+                                    shade_fg,
+                                    bg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x2592 => {
+                                // ▒ Medium shade (50%)
+                                let shade_fg = [fg[0], fg[1], fg[2], 0.50];
+                                text_renderer.push_rect_with_bg(
+                                    x,
+                                    y,
+                                    cell_pixel_w,
+                                    cell_h,
+                                    shade_fg,
+                                    bg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x2593 => {
+                                // ▓ Dark shade (75%)
+                                let shade_fg = [fg[0], fg[1], fg[2], 0.75];
+                                text_renderer.push_rect_with_bg(
+                                    x,
+                                    y,
+                                    cell_pixel_w,
+                                    cell_h,
+                                    shade_fg,
+                                    bg,
+                                    &glyph_atlas,
+                                );
+                            }
+
+                            // Quarter blocks (quadrants)
+                            0x2596 => {
+                                // ▖ Quadrant lower left
+                                let hw = (cell_pixel_w / 2.0).ceil();
+                                let hh = (cell_h / 2.0).ceil();
+                                text_renderer.push_rect(
+                                    x,
+                                    y + hh,
+                                    hw,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x2597 => {
+                                // ▗ Quadrant lower right
+                                let hw = (cell_pixel_w / 2.0).floor();
+                                let hh = (cell_h / 2.0).ceil();
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - hw,
+                                    y + hh,
+                                    hw,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x2598 => {
+                                // ▘ Quadrant upper left
+                                let hw = (cell_pixel_w / 2.0).ceil();
+                                let hh = (cell_h / 2.0).ceil();
+                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
+                            }
+                            0x2599 => {
+                                // ▙ Quadrant upper left and lower left and lower right
+                                let hw = (cell_pixel_w / 2.0).ceil();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper left
+                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
+                                // Lower half
+                                text_renderer.push_rect(
+                                    x,
+                                    y + hh,
+                                    cell_pixel_w,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259A => {
+                                // ▚ Quadrant upper left and lower right (diagonal)
+                                let hw = (cell_pixel_w / 2.0).ceil();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper left
+                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
+                                // Lower right
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - (cell_pixel_w / 2.0).floor(),
+                                    y + hh,
+                                    (cell_pixel_w / 2.0).floor(),
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259B => {
+                                // ▛ Quadrant upper left and upper right and lower left
+                                let hw = (cell_pixel_w / 2.0).ceil();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper half
+                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
+                                // Lower left
+                                text_renderer.push_rect(
+                                    x,
+                                    y + hh,
+                                    hw,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259C => {
+                                // ▜ Quadrant upper left and upper right and lower right
+                                let hw = (cell_pixel_w / 2.0).floor();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper half
+                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
+                                // Lower right
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - hw,
+                                    y + hh,
+                                    hw,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259D => {
+                                // ▝ Quadrant upper right
+                                let hw = (cell_pixel_w / 2.0).floor();
+                                let hh = (cell_h / 2.0).ceil();
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - hw,
+                                    y,
+                                    hw,
+                                    hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259E => {
+                                // ▞ Quadrant upper right and lower left (diagonal)
+                                let hw_ceil = (cell_pixel_w / 2.0).ceil();
+                                let hw_floor = (cell_pixel_w / 2.0).floor();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper right
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - hw_floor,
+                                    y,
+                                    hw_floor,
+                                    hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                                // Lower left
+                                text_renderer.push_rect(
+                                    x,
+                                    y + hh,
+                                    hw_ceil,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            0x259F => {
+                                // ▟ Quadrant upper right and lower left and lower right
+                                let hw = (cell_pixel_w / 2.0).floor();
+                                let hh = (cell_h / 2.0).ceil();
+                                // Upper right
+                                text_renderer.push_rect(
+                                    x + cell_pixel_w - hw,
+                                    y,
+                                    hw,
+                                    hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                                // Lower half
+                                text_renderer.push_rect(
+                                    x,
+                                    y + hh,
+                                    cell_pixel_w,
+                                    cell_h - hh,
+                                    fg,
+                                    &glyph_atlas,
+                                );
+                            }
+                            // Powerline: draw programmatically with smoothstep AA
+                            // E0B0/E0B2: solid separators
+                            0xE0B0 => draw_powerline_triangle(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                true,
+                                1.0,
+                            ),
+                            0xE0B2 => draw_powerline_triangle(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                false,
+                                1.0,
+                            ),
+                            // E0B4/E0B6: solid semicircles
+                            0xE0B4 => draw_powerline_semicircle(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                true,
+                                1.0,
+                            ),
+                            0xE0B6 => draw_powerline_semicircle(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                false,
+                                1.0,
+                            ),
+                            // E0B5/E0B7: thin semicircles (outline only)
+                            0xE0B5 => draw_powerline_semicircle_outline(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                true,
+                            ),
+                            0xE0B7 => draw_powerline_semicircle_outline(
+                                x,
+                                y,
+                                cell_w,
+                                cell_h,
+                                fg,
+                                bg,
+                                &glyph_atlas,
+                                &mut text_renderer,
+                                false,
+                            ),
+                            _ => if let Some(shape) = drawing::cell_mask::Shape::for_char(first_char) {
+                                text_renderer.push_cell_mask(
+                                    shape, [x, y, cell_pixel_w, cell_h], fg, bg, &mut glyph_atlas,
+                                );
+                            } else {
+                                // Fallback for unhandled transition chars (powerline variants, etc.)
+                                // Apply LCD compositing with actual cell background
+                                glyph_atlas.ensure_glyph(first_char);
+                                let baseline_y = (y + ascent).round();
+
+                                let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
+
+                                text_renderer.push_text_with_bg_lcd(
+                                    grapheme,
+                                    x,
+                                    baseline_y,
+                                    fg,
+                                    bg,
+                                    lcd_mix,
+                                    &glyph_atlas,
+                                );
+                            }
+                        }
+                        if overline {
+                            text_renderer.push_rect(x, y, cell_pixel_w, line_h, fg, &glyph_atlas);
+                        }
+                        break 'cell_ink;
+                    }
+
+                    // Emoji check (use cached IS_EMOJI flag from Cell)
+                    // Text-default pictographs outside the BMP (U+1F5A5, ...)
+                    // are one cell wide and rarely in text fonts, so they
+                    // also try the emoji font, fitted into their cell.
+                    let is_emoji_grapheme = uses_emoji_font(cell);
+                    let mut emoji_drawn = false;
+                    if is_emoji_grapheme && emoji_atlas.is_available() {
+                        // Search by entire grapheme (supports flags and ZWJ sequences)
+                        // Fit the square bitmap into the cells the emoji
+                        // occupies (one when it could not be widened).
+                        let cell_span_w = cell_w * f32::from(cell.width.max(1));
+                        let emoji_size = cell_h.min(cell_span_w);
+                        let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
+                        let emoji_y = y + (cell_h - emoji_size) / 2.0;
+                        if let Some(info) = emoji_atlas.ensure_grapheme(grapheme, cell_h as u32)
+                        {
+                            emoji_renderer.push_emoji(
+                                emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
+                                info.uv_w, info.uv_h,
+                            );
+                            emoji_drawn = true;
+                        }
+                    }
+                    if !emoji_drawn { 'glyph: {
+                        let baseline_y = (y + ascent).round();
+
+                        let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
+
+                        if let Some(bar) = progress_bar(cell, &mut glyph_atlas) {
+                            text_renderer.push_glyph_with_info(&bar, x, baseline_y, fg, bg, lcd_mix);
+                            break 'glyph;
+                        }
+                        let font_style = rendered_style(cell, &mut glyph_atlas);
+                        if is_narrow_icon(cell, font_style) {
+                            let boundary = |start: usize, end: usize| {
+                                start == col + 1 || end == col + 1
+                            };
+                            // Keep a run of symbols such as ①②③ at one size.
+                            let spare = col + 1 < max_cols
+                                && !(col > 0 && is_narrow_icon(term.display_cell(row, col - 1), font_style))
+                                && icon_has_space(cell, term.display_cell(row, col + 1))
+                                && !row_selection.is_some_and(|(s, e)| boundary(s, e))
+                                && !row_search_matches.iter().any(|&(s, e, _)| boundary(s, e));
+                            if !spare {
+                                if let Some(icon) = glyph_atlas.fitted_icon(first_char) {
+                                    text_renderer.push_glyph_with_info(
+                                        &icon, x, baseline_y, fg, bg, lcd_mix,
+                                    );
+                                    break 'glyph;
+                                }
+                            }
+                        }
+
+                        let glyph_start = text_renderer.instance_count();
+                        // Try ligature rendering via shaped glyph map
+                        let mut shaped_drawn = false;
+                        if grapheme.len() > first_char.len_utf8() {
+                            if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, font_style, &font_data) {
+                                for glyph in glyphs {
+                                    text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
+                                }
+                                shaped_drawn = true;
+                            }
+                        } else if let Some(sg) = shaped_map
+                            .and_then(|map| map[col])
+                            .filter(|sg| sg.glyph_id != 0)
+                        {
+                            let key = font::lcd_atlas::GlyphKey::shaped(font_style, sg.glyph_id);
+                            if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
+                                let info = sg.placed(info);
+                                text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
+                                ligature_skip_until = col + sg.cell_span as usize;
+                                shaped_drawn = true;
+                            }
+                        }
+
+                        // Fallback: character-based rendering
+                        if !shaped_drawn {
+                            // Ensure all glyphs in grapheme are in atlas
+                            for ch in grapheme.chars() {
+                                if font::lcd_atlas::is_selector(ch) { continue; }
+                                glyph_atlas.ensure_glyph_styled(ch, font_style, x.fract());
+                            }
+
+                            // Render full grapheme with style (bold/italic/regular)
+                            if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
+                                text_renderer.push_text_with_bg_lcd(
+                                    grapheme,
+                                    x,
+                                    baseline_y,
+                                    fg,
+                                    bg,
+                                    lcd_mix,
+                                    &glyph_atlas,
+                                );
+                            } else {
+                                text_renderer.push_text_with_bg_lcd_styled(
+                                    grapheme,
+                                    x,
+                                    baseline_y,
+                                    fg,
+                                    bg,
+                                    lcd_mix,
+                                    font_style,
+                                    &glyph_atlas,
+                                );
+                            }
+                        }
+
+                        // LCD quads include their own background. Follow the
+                        // destination cell for ink crossing a highlight edge.
+                        if cell.attrs.contains(terminal::grid::CellAttrs::SIZED_TEXT) {
+                            text_renderer.fit_text_width(glyph_start, x, cell_pixel_w);
+                        } else if split_backgrounds && cell.width == 1 {
+                            text_renderer.split_cell_glyph(
+                                glyph_start, margin_x, cell_w, max_cols, |dst| {
+                                    if dst == col {
+                                        return (bg, lcd_mix);
+                                    }
+                                    let other = term.display_cell(row, dst);
+                                    let base = if other.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
+                                        effective_fg(&other.fg)
+                                    } else {
+                                        effective_bg(&other.bg)
+                                    };
+                                    let color = highlighted_bg(dst, base);
+                                    let mix = lcd_mix_for(luma(0, &fg), luma(1, &color), color);
+                                    (color, mix)
+                                },
+                            );
+                        }
+                    } }
+                }
+
+                // Strikethrough rendering (CSI 9 m) — drawn after glyphs so line is visible on top
+                if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE) {
+                    let strike_fg = dim(cell, col, foreground_at(cell, col));
+                    let strike_y = y + ((cell_h - line_h) / 2.0).ceil();
+                    text_renderer.push_rect(
+                        x,
+                        strike_y,
+                        cell_pixel_w,
+                        line_h,
+                        strike_fg,
+                        &glyph_atlas,
+                    );
+                }
+            }
+
+            // Glyph quads are opaque. Lines drawn first lost the pixels where
+            // descenders and kanji touch them. The background pass already
+            // located the first decorated cell.
             let mut col = row_paint[row].first_underline;
             while col < grid.cols() {
                 let cell = if term.scroll_offset > 0 {
@@ -7075,7 +7552,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let run_x = margin_x + run_start as f32 * cell_w;
                 let run_w = run_len as f32 * cell_w;
                 let run_y = margin_y + row as f32 * cell_h;
-                let underline_y = run_y + cell_h - 2.0;
+                let underline_y = run_y + cell_h - 1.0 - line_h;
 
                 // Draw according to underline style
                 match run_style {
@@ -7086,7 +7563,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                 run_x,
                                 underline_y,
                                 run_w,
-                                1.0,
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -7097,7 +7574,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             run_x,
                             underline_y,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
@@ -7105,9 +7582,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     terminal::grid::UnderlineStyle::Double => {
                         text_renderer.push_rect(
                             run_x,
-                            underline_y - 2.0,
+                            underline_y - 2.0 * line_h,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
@@ -7115,73 +7592,28 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             run_x,
                             underline_y,
                             run_w,
-                            1.0,
+                            line_h,
                             run_color,
                             &glyph_atlas,
                         );
                     }
                     terminal::grid::UnderlineStyle::Curly => {
-                        // Curly line: draw with SDF shader (anti-aliased)
-                        let baseline_y = (run_y + ascent).round();
-                        let desc = (cell_h - ascent).max(2.0);
-
-                        // Allowed line: below the upper half of descender
-                        let allowed_top = baseline_y + desc * 0.5;
-
-                        let mut amplitude = (desc * 0.40).clamp(1.2, 2.0);
-                        let mut thickness = (desc * 0.12).clamp(0.6, 0.9);
-                        if thickness > amplitude * 0.5 {
-                            thickness = amplitude * 0.5;
-                        }
-
-                        let wavelength = (cell_w * 1.3).clamp(6.0, 9.0);
-
-                        // Place base position near cell bottom
-                        let mut base_y = run_y + cell_h - 1.0;
-                        let mut wave_top = base_y - amplitude - thickness;
-
-                        // If wave top is above allowed line, push down base_y
-                        if wave_top < allowed_top {
-                            let delta = allowed_top - wave_top;
-                            base_y += delta;
-                            wave_top += delta;
-                        }
-
-                        // Reduce amplitude if overflowing bottom
-                        let max_base = run_y + cell_h - 1.0;
-                        if base_y > max_base {
-                            let overshoot = base_y - max_base;
-                            amplitude = (amplitude - overshoot).max(1.0);
-                            base_y = max_base;
-                            wave_top = base_y - amplitude - thickness;
-                        }
-
-                        base_y = base_y.floor() + 0.5;
-
-                        let wave_height = (amplitude + thickness) * 2.0 + 2.0;
-
+                        let wave = CurlyWave::new(cell_w, cell_h, ascent);
                         curly_renderer.push_curly(
-                            run_x,
-                            wave_top,
-                            run_w,
-                            wave_height,
-                            run_color,
-                            amplitude,
-                            wavelength,
-                            thickness,
-                            base_y,
+                            run_x, run_y + wave.top, run_w, cell_h - wave.top, run_color,
+                            wave.amplitude, wave.wavelength, wave.thickness, run_y + wave.center,
                         );
                     }
                     terminal::grid::UnderlineStyle::Dotted => {
-                        let dot_size = 1.0;
-                        let gap = 2.0;
+                        let dot_size = line_h;
+                        let gap = 2.0 * line_h;
                         let mut dx = run_x;
                         while dx < run_x + run_w {
                             text_renderer.push_rect(
                                 dx,
                                 underline_y,
-                                dot_size,
-                                1.0,
+                                dot_size.min(run_x + run_w - dx),
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -7189,15 +7621,15 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         }
                     }
                     terminal::grid::UnderlineStyle::Dashed => {
-                        let dash_len = 4.0_f32;
-                        let gap = 2.0_f32;
+                        let dash_len = 4.0 * line_h;
+                        let gap = 2.0 * line_h;
                         let mut dx = run_x;
                         while dx < run_x + run_w {
                             text_renderer.push_rect(
                                 dx,
                                 underline_y,
                                 dash_len.min(run_x + run_w - dx),
-                                1.0,
+                                line_h,
                                 run_color,
                                 &glyph_atlas,
                             );
@@ -7206,853 +7638,23 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     }
                 }
             }
-
-            // Match the selection and search colors already painted behind the text.
-            let highlighted_bg = |col: usize, mut bg_rgba: [f32; 4]| {
-                // Selection highlight - LCD compositing uses same blend as Pass 1
-                if let Some((sel_start, sel_end)) = row_selection {
-                    if col >= sel_start && col < sel_end {
-                        let a = selection_alpha;
-                        bg_rgba[0] = selection_color[0] * a + bg_rgba[0] * (1.0 - a);
-                        bg_rgba[1] = selection_color[1] * a + bg_rgba[1] * (1.0 - a);
-                        bg_rgba[2] = selection_color[2] * a + bg_rgba[2] * (1.0 - a);
-                    }
-                }
-                // Search highlight - blend in sRGB space to match GPU blending
-                if !row_search_matches.is_empty() {
-                    for &(start_col, end_col, match_idx) in &row_search_matches {
-                        if col >= start_col && col < end_col.min(grid.cols()) {
-                            let is_current = current_match_idx == Some(match_idx);
-                            let hl_color = if is_current {
-                                [1.0, 0.6, 0.0, 0.5] // Orange
-                            } else {
-                                [1.0, 1.0, 0.0, 0.3] // Yellow
-                            };
-                            let a = hl_color[3];
-                            // Blend in sRGB space (matches GPU's default blend mode)
-                            bg_rgba[0] = hl_color[0] * a + bg_rgba[0] * (1.0 - a);
-                            bg_rgba[1] = hl_color[1] * a + bg_rgba[1] * (1.0 - a);
-                            bg_rgba[2] = hl_color[2] * a + bg_rgba[2] * (1.0 - a);
-                            break;
-                        }
-                    }
-                }
-                [bg_rgba[0], bg_rgba[1], bg_rgba[2]]
-            };
-
-            // Combined into single loop to reduce grid traversals
-            // Track ligature continuation columns to skip glyph drawing
-            let mut ligature_skip_until: usize = 0;
-            // The placeholder cell directly to the left, for inheritance
-            let mut left_placeholder: Option<(usize, terminal::grid::PlaceholderCell)> = None;
-            for col in first_col..glyph_cols {
-                let cell = term.display_cell(row, col);
-                if cell.width == 0 {
-                    continue;
-                }
-
-                // SGR 8 leaves only the background, including under a
-                // selection or search tint. Do not paint a glyph mask.
-                if cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN) {
-                    continue;
-                }
-
-                // Skip glyph drawing for ligature continuation cells
-                // (decorations like overline/strikethrough are still drawn below)
-                let in_ligature_continuation = col < ligature_skip_until;
-
-                let x = margin_x + col as f32 * cell_w;
-                let y = margin_y + row as f32 * cell_h;
-
-                // Width of cell in pixels (wide chars occupy 2 cells)
-                let cell_pixel_w = cell.width as f32 * cell_w;
-
-                // Check INVERSE for decorations
-                let is_inverse = cell.attrs.contains(terminal::grid::CellAttrs::INVERSE);
-
-                if cell.attrs.contains(terminal::grid::CellAttrs::BLINK) && !text_blink_visible {
-                    continue;
-                }
-
-                // Overline rendering (CSI 53 m) — skip if HIDDEN
-                if cell.attrs.contains(terminal::grid::CellAttrs::OVERLINE) {
-                    let mut fg = foreground_at(cell, col);
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
-                    }
-                    text_renderer.push_rect(x, y, cell_pixel_w, 1.0, fg, &glyph_atlas);
-                }
-
-                // Strikethrough: deferred to after glyph rendering (drawn on top of text)
-
-                let grapheme = &cell.grapheme;
-                let first_ch = grapheme.chars().next().unwrap_or(' ');
-
-                // Unicode placeholder (U+10EEEE) — render image tile instead of glyph
-                if first_ch == terminal::grid::IMAGE_PLACEHOLDER_CHAR {
-                    let left = left_placeholder.filter(|&(c, _)| c + 1 == col).map(|(_, p)| p);
-                    let placeholder = terminal::grid::PlaceholderCell::decode(cell, left);
-                    left_placeholder = Some((col, placeholder));
-                    let image_id = placeholder.image_id();
-                    let placement_id = placeholder.placement_id();
-
-                    // Find the image and draw the appropriate tile
-                    if let Some(image) = term.images.get(image_id).filter(|_| image_id > 0) {
-                        let key = gpu::image_key(render_pane_id.0, image_id);
-                        let virtual_placement = grid.image_placements.iter().find(|p| {
-                            p.id == image_id && p.is_virtual && (placement_id == 0 || p.placement_id == placement_id)
-                        });
-                        if let Some(p) = virtual_placement {
-                            if let Some(([dx, dy, w, h], [u0, v0, u1, v1])) = terminal::grid::placeholder_tile(
-                                (image.width, image.height),
-                                (p.width_cells as u32, p.height_cells as u32),
-                                (placeholder.row, placeholder.col),
-                                (cell_w, cell_h),
-                            ) {
-                                image.placeholder_visible.set(true);
-                                PlaceholderTile {
-                                    key, placement: p.placement_id,
-                                    rect: [x + dx, y + dy, w, h],
-                                    uv: (u0, v0, u1, v1),
-                                }.append_to(&mut placeholder_tiles);
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                if !grapheme.is_empty() && grapheme != " " && !in_ligature_continuation {
-                    // Handle INVERSE attribute (SGR 7): swap fg and bg (is_inverse defined above)
-                    let mut fg = foreground_at(cell, col);
-
-                    // DIM (SGR 2): reduce foreground brightness by 50%
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        fg = [fg[0] * 0.5, fg[1] * 0.5, fg[2] * 0.5, fg[3]];
-                    }
-
-                    let bg_rgba = if is_inverse {
-                        effective_fg(&cell.fg)
-                    } else {
-                        effective_bg(&cell.bg)
-                    };
-
-                    let bg = highlighted_bg(col, bg_rgba);
-                    let first_char = cell.ch();
-
-                    // Use the final cell background for antialiased corners.
-                    if ('─'..='╿').contains(&first_char)
-                        && draw_box_drawing(
-                            first_char, x, y, cell_w, cell_h, fg, bg,
-                            &glyph_atlas, &mut text_renderer,
-                        )
-                    {
-                        continue;
-                    }
-
-                    // Half-block and Powerline characters: draw as pixel-perfect rectangles
-                    // This prevents visible lines caused by font glyph antialiasing
-                    let cp = first_char as u32;
-                    if is_transition_char(first_char) {
-                        let cell_pixel_w = cell.width as f32 * cell_w;
-                        let is_powerline = constants::is_powerline(cp);
-                        let is_block_element = constants::is_block_element(cp);
-
-                        // Draw per-cell background for block elements (Pass1 skipped)
-                        // Block elements need explicit background to fill the "empty" portion
-                        if is_powerline || is_block_element {
-                            text_renderer.push_rect(
-                                x,
-                                y,
-                                cell_pixel_w,
-                                cell_h,
-                                [bg[0], bg[1], bg[2], 1.0],
-                                &glyph_atlas,
-                            );
-                        }
-
-                        // For transition characters: use programmatic draw or glyph fallback
-                        // Block elements helper - fractional heights and widths
-                        let eighth_h = cell_h / 8.0;
-                        let eighth_w = cell_pixel_w / 8.0;
-
-                        match cp {
-                            // === Block elements: U+2580-U+259F ===
-
-                            // Upper/Lower eighth blocks (vertical divisions)
-                            0x2580 => {
-                                // ▀ Upper half block (4/8 from top)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    (4.0 * eighth_h).ceil(),
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2581 => {
-                                // ▁ Lower one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2582 => {
-                                // ▂ Lower one quarter block (2/8)
-                                let h = (2.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2583 => {
-                                // ▃ Lower three eighths block
-                                let h = (3.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2584 => {
-                                // ▄ Lower half block (4/8)
-                                let h = (4.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2585 => {
-                                // ▅ Lower five eighths block
-                                let h = (5.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2586 => {
-                                // ▆ Lower three quarters block (6/8)
-                                let h = (6.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2587 => {
-                                // ▇ Lower seven eighths block
-                                let h = (7.0 * eighth_h).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - h,
-                                    cell_pixel_w,
-                                    h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2588 => {
-                                // █ Full block (8/8)
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Left/Right eighth blocks (horizontal divisions)
-                            0x2589 => {
-                                // ▉ Left seven eighths block
-                                let w = (7.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258A => {
-                                // ▊ Left three quarters block (6/8)
-                                let w = (6.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258B => {
-                                // ▋ Left five eighths block
-                                let w = (5.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258C => {
-                                // ▌ Left half block (4/8)
-                                let w = (4.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258D => {
-                                // ▍ Left three eighths block
-                                let w = (3.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258E => {
-                                // ▎ Left one quarter block (2/8)
-                                let w = (2.0 * eighth_w).ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x258F => {
-                                // ▏ Left one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(x, y, w, cell_h, fg, &glyph_atlas);
-                            }
-                            0x2590 => {
-                                // ▐ Right half block (4/8 from right)
-                                let w = (4.0 * eighth_w).floor();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Shade blocks
-                            0x2591 => {
-                                // ░ Light shade (25%) - draw with reduced alpha
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.25];
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2592 => {
-                                // ▒ Medium shade (50%)
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.50];
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2593 => {
-                                // ▓ Dark shade (75%)
-                                let shade_fg = [fg[0], fg[1], fg[2], 0.75];
-                                text_renderer.push_rect(
-                                    x,
-                                    y,
-                                    cell_pixel_w,
-                                    cell_h,
-                                    shade_fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Upper and right one eighth blocks
-                            0x2594 => {
-                                // ▔ Upper one eighth block
-                                let h = eighth_h.ceil();
-                                text_renderer.push_rect(x, y, cell_pixel_w, h, fg, &glyph_atlas);
-                            }
-                            0x2595 => {
-                                // ▕ Right one eighth block
-                                let w = eighth_w.ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - w,
-                                    y,
-                                    w,
-                                    cell_h,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-
-                            // Quarter blocks (quadrants)
-                            0x2596 => {
-                                // ▖ Quadrant lower left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - hh,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2597 => {
-                                // ▗ Quadrant lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y + cell_h - hh,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x2598 => {
-                                // ▘ Quadrant upper left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                            }
-                            0x2599 => {
-                                // ▙ Quadrant upper left and lower left and lower right
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper left
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                                // Lower half
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - hh,
-                                    cell_pixel_w,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259A => {
-                                // ▚ Quadrant upper left and lower right (diagonal)
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper left
-                                text_renderer.push_rect(x, y, hw, hh, fg, &glyph_atlas);
-                                // Lower right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - (cell_pixel_w / 2.0).floor(),
-                                    y + cell_h - hh,
-                                    (cell_pixel_w / 2.0).floor(),
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259B => {
-                                // ▛ Quadrant upper left and upper right and lower left
-                                let hw = (cell_pixel_w / 2.0).ceil();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper half
-                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
-                                // Lower left
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - hh,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259C => {
-                                // ▜ Quadrant upper left and upper right and lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper half
-                                text_renderer.push_rect(x, y, cell_pixel_w, hh, fg, &glyph_atlas);
-                                // Lower right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y + cell_h - hh,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259D => {
-                                // ▝ Quadrant upper right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259E => {
-                                // ▞ Quadrant upper right and lower left (diagonal)
-                                let hw_ceil = (cell_pixel_w / 2.0).ceil();
-                                let hw_floor = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw_floor,
-                                    y,
-                                    hw_floor,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                                // Lower left
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - hh,
-                                    hw_ceil,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            0x259F => {
-                                // ▟ Quadrant upper right and lower left and lower right
-                                let hw = (cell_pixel_w / 2.0).floor();
-                                let hh = (cell_h / 2.0).ceil();
-                                // Upper right
-                                text_renderer.push_rect(
-                                    x + cell_pixel_w - hw,
-                                    y,
-                                    hw,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                                // Lower half
-                                text_renderer.push_rect(
-                                    x,
-                                    y + cell_h - hh,
-                                    cell_pixel_w,
-                                    hh,
-                                    fg,
-                                    &glyph_atlas,
-                                );
-                            }
-                            // Powerline: draw programmatically with smoothstep AA
-                            // E0B0/E0B2: solid separators
-                            0xE0B0 => draw_powerline_triangle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                                1.0,
-                            ),
-                            0xE0B2 => draw_powerline_triangle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                                1.0,
-                            ),
-                            // E0B1/E0B3: thin separators (outline only)
-                            0xE0B1 => draw_powerline_triangle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                            ),
-                            0xE0B3 => draw_powerline_triangle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                            ),
-                            // E0B4/E0B6: solid semicircles
-                            0xE0B4 => draw_powerline_semicircle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                                1.0,
-                            ),
-                            0xE0B6 => draw_powerline_semicircle(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                                1.0,
-                            ),
-                            // E0B5/E0B7: thin semicircles (outline only)
-                            0xE0B5 => draw_powerline_semicircle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                true,
-                            ),
-                            0xE0B7 => draw_powerline_semicircle_outline(
-                                x,
-                                y,
-                                cell_w,
-                                cell_h,
-                                fg,
-                                bg,
-                                &glyph_atlas,
-                                &mut text_renderer,
-                                false,
-                            ),
-                            _ => {
-                                // Fallback for unhandled transition chars (powerline variants, etc.)
-                                // Apply LCD compositing with actual cell background
-                                glyph_atlas.ensure_glyph(first_char);
-                                let baseline_y = (y + ascent).round();
-
-                                let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
-
-                                text_renderer.push_text_with_bg_lcd(
-                                    grapheme,
-                                    x,
-                                    baseline_y,
-                                    fg,
-                                    bg,
-                                    lcd_mix,
-                                    &glyph_atlas,
-                                );
-                            }
-                        }
-                        continue;
-                    }
-
-                    // Emoji check (use cached IS_EMOJI flag from Cell)
-                    // Text-default pictographs outside the BMP (U+1F5A5, ...)
-                    // are one cell wide and rarely in text fonts, so they
-                    // also try the emoji font, fitted into their cell.
-                    let is_emoji_grapheme =
-                        cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
-                            || grapheme.chars().next().is_some_and(|c| {
-                                c as u32 >= 0x1F000 && font::emoji::is_emoji(c)
-                            });
-                    let mut emoji_drawn = false;
-                    if is_emoji_grapheme && emoji_atlas.is_available() {
-                        // Search by entire grapheme (supports flags and ZWJ sequences)
-                        // Fit the square bitmap into the cells the emoji
-                        // occupies (one when it could not be widened).
-                        let cell_span_w = cell_w * f32::from(cell.width.max(1));
-                        let emoji_size = cell_h.min(cell_span_w);
-                        let emoji_x = x + (cell_span_w - emoji_size) / 2.0;
-                        let emoji_y = y + (cell_h - emoji_size) / 2.0;
-                        if let Some(info) = emoji_atlas.ensure_grapheme(gl, grapheme, cell_h as u32)
-                        {
-                            emoji_renderer.push_emoji(
-                                emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
-                                info.uv_w, info.uv_h,
-                            );
-                            emoji_drawn = true;
-                        } else if let Some(first_emoji) =
-                            grapheme.chars().find(|c| font::emoji::is_emoji(*c))
-                        {
-                            // Retry with first emoji if entire ZWJ sequence not found
-                            if let Some(info) = emoji_atlas.ensure_glyph(first_emoji, cell_h as u32)
-                            {
-                                emoji_renderer.push_emoji(
-                                    emoji_x, emoji_y, emoji_size, emoji_size, info.uv_x, info.uv_y,
-                                    info.uv_w, info.uv_h,
-                                );
-                                emoji_drawn = true;
-                            }
-                        }
-                    }
-                    if !emoji_drawn {
-                        let font_style = cell_font_style(cell.attrs);
-                        let baseline_y = (y + ascent).round();
-
-                        let lcd_mix = lcd_mix_for(luma(0, &fg), luma(1, &bg), bg);
-
-                        if matches!(cp, 0xe000..=0xf8ff | 0xf0000..=0xffffd)
-                            && cell.width == 1 && grapheme.len() == first_char.len_utf8()
-                            && matches!(font_style, font::lcd_atlas::FontStyle::Regular)
-                        {
-                            let boundary = |start: usize, end: usize| {
-                                start == col + 1 || end == col + 1
-                            };
-                            let spare = col + 1 < max_cols
-                                && icon_has_space(cell, term.display_cell(row, col + 1))
-                                && !row_selection.is_some_and(|(s, e)| boundary(s, e))
-                                && !row_search_matches.iter().any(|&(s, e, _)| boundary(s, e));
-                            if !spare {
-                                if let Some(icon) = glyph_atlas.fitted_icon(first_char) {
-                                    text_renderer.push_glyph_with_info(
-                                        &icon, x, baseline_y, fg, bg, lcd_mix,
-                                    );
-                                    continue;
-                                }
-                            }
-                        }
-
-                        let glyph_start = text_renderer.instance_count();
-                        // Try ligature rendering via shaped glyph map
-                        let mut shaped_drawn = false;
-                        if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                            if grapheme.len() > first_char.len_utf8() {
-                                if let Some(glyphs) = glyph_atlas.resolve_cluster(grapheme, &font_data) {
-                                    for glyph in glyphs {
-                                        text_renderer.push_glyph_with_info(glyph, x, baseline_y, fg, bg, lcd_mix);
-                                    }
-                                    shaped_drawn = true;
-                                }
-                            } else if let Some(sg) = shaped_map
-                                .and_then(|map| map[col])
-                                .filter(|sg| sg.glyph_id != 0)
-                            {
-                                let key = font::lcd_atlas::GlyphKey { font_idx: 0, glyph_id: sg.glyph_id };
-                                if let Some(info) = glyph_atlas.resolve_glyph_id(key) {
-                                    text_renderer.push_glyph_with_info(&info, x, baseline_y, fg, bg, lcd_mix);
-                                    ligature_skip_until = col + sg.cell_span as usize;
-                                    shaped_drawn = true;
-                                }
-                            }
-                        }
-
-                        // Fallback: character-based rendering
-                        if !shaped_drawn {
-                            // Ensure all glyphs in grapheme are in atlas
-                            for ch in grapheme.chars() {
-                                if font::lcd_atlas::is_selector(ch) { continue; }
-                                glyph_atlas.ensure_glyph_styled(ch, font_style, x.fract());
-                            }
-
-                            // Render full grapheme with style (bold/italic/regular)
-                            if matches!(font_style, font::lcd_atlas::FontStyle::Regular) {
-                                text_renderer.push_text_with_bg_lcd(
-                                    grapheme,
-                                    x,
-                                    baseline_y,
-                                    fg,
-                                    bg,
-                                    lcd_mix,
-                                    &glyph_atlas,
-                                );
-                            } else {
-                                text_renderer.push_text_with_bg_lcd_styled(
-                                    grapheme,
-                                    x,
-                                    baseline_y,
-                                    fg,
-                                    bg,
-                                    lcd_mix,
-                                    font_style,
-                                    &glyph_atlas,
-                                );
-                            }
-                        }
-
-                        // LCD quads include their own background. Follow the
-                        // destination cell for ink crossing a highlight edge.
-                        if cell.attrs.contains(terminal::grid::CellAttrs::SIZED_TEXT) {
-                            text_renderer.fit_text_width(glyph_start, x, cell_pixel_w);
-                        } else if split_backgrounds && cell.width == 1 {
-                            text_renderer.split_cell_glyph(
-                                glyph_start, margin_x, cell_w, max_cols, |dst| {
-                                    if dst == col {
-                                        return (bg, lcd_mix);
-                                    }
-                                    let other = term.display_cell(row, dst);
-                                    let base = if other.attrs.contains(terminal::grid::CellAttrs::INVERSE) {
-                                        effective_fg(&other.fg)
-                                    } else {
-                                        effective_bg(&other.bg)
-                                    };
-                                    let color = highlighted_bg(dst, base);
-                                    let mix = lcd_mix_for(luma(0, &fg), luma(1, &color), color);
-                                    (color, mix)
-                                },
-                            );
-                        }
-                    }
-                }
-
-                // Strikethrough rendering (CSI 9 m) — drawn after glyphs so line is visible on top
-                if cell.attrs.contains(terminal::grid::CellAttrs::STRIKE) {
-                    let mut strike_fg = foreground_at(cell, col);
-                    if cell.attrs.contains(terminal::grid::CellAttrs::DIM) {
-                        strike_fg = [
-                            strike_fg[0] * 0.5,
-                            strike_fg[1] * 0.5,
-                            strike_fg[2] * 0.5,
-                            strike_fg[3],
-                        ];
-                    }
-                    let strike_y = y + cell_h / 2.0;
-                    text_renderer.push_rect(
-                        x,
-                        strike_y,
-                        cell_pixel_w,
-                        1.0,
-                        strike_fg,
-                        &glyph_atlas,
-                    );
-                }
-            }
+            let row_y = (margin_y + row as f32 * cell_h).floor();
+            grid.note_overhang(row, text_renderer.leaves_row(row_start, row_y, row_y + cell_h.ceil()));
         }
 
         startup.mark("grid_built");
-        // === Pass 3.5: Curly line rendering (SDF + smoothstep) ===
         // Include both partially visible rows but keep their ink inside
         // the terminal grid, even for a rotated or split display.
         let r = pane.rect;
         let h = if shift > 0.0 { r.height.min(grid.rows() as f32 * cell_h) } else { r.height };
         let clip = (r.x, r.y, r.width, h);
+        // The narrowest grid can be wider than its pane.
+        let clipped = shift > 0.0 || r.width < terminal::grid::MIN_COLUMNS as f32 * cell_w;
         let clip_view = || {
             gpu::fbo::scissor_logical(gl, clip, display_config.rotation,
                 display_config.width, display_config.height);
         };
-        if shift > 0.0 { clip_view(); }
-        curly_renderer.flush(gl, screen_w, screen_h);
+        if clipped { clip_view(); }
 
         // Text cursor and mouse cursor are drawn after FBO blit (outside FBO cache)
         // to avoid cursor trails in cached content
@@ -8086,7 +7688,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
         // Smooth scrolling and edit reuse already have an active scissor.
         let flush_images = |renderer: &mut gpu::ImageRenderer| {
             if !renderer.retain_visible(clip) { return; }
-            let set_clip = !reuse_edit && shift == 0.0;
+            let set_clip = !reuse_edit && !clipped;
             if set_clip { clip_view(); }
             renderer.flush(gl, screen_w, screen_h, &term.images);
             if set_clip { unsafe { gl.disable(glow::SCISSOR_TEST); } }
@@ -8108,6 +7710,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
         }
 
+        // Text quads carry opaque cell backgrounds, so waves go on top.
+        curly_renderer.flush(gl, screen_w, screen_h);
+
         startup.mark("text_drawn");
         // === Emoji rendering (after text) ===
         emoji_atlas.upload_if_dirty(gl);
@@ -8122,7 +7727,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             queue_placement(&mut image_renderer, placement);
         }
         flush_images(&mut image_renderer);
-        if !reuse_edit && shift > 0.0 { unsafe { gl.disable(glow::SCISSOR_TEST); } }
+        if !reuse_edit && clipped { unsafe { gl.disable(glow::SCISSOR_TEST); } }
 
         } // end of per-pane rendering loop
 
@@ -8184,7 +7789,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             }
         };
         let (selection_color, selection_alpha) = grid.colors.selection_bg.map_or(
-            ([config_selection.0, config_selection.1, config_selection.2], 0.35_f32),
+            (rgb_f32(grid.default_colors.selection_bg), 0.35_f32),
             |(r, g, b)| ([r, g, b].map(|c| c as f32 / 255.0), 1.0),
         );
 
@@ -8228,7 +7833,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             if !emoji || text.contains('\u{fe0e}') || !atlas.is_available() {
                 return false;
             }
-            let Some(info) = atlas.ensure_grapheme(gl, text, cell_h as u32) else {
+            let Some(info) = atlas.ensure_grapheme(text, cell_h as u32) else {
                 return false;
             };
             let size = cell_h.min(span);
@@ -8237,6 +7842,25 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 size, size, info.uv_x, info.uv_y, info.uv_w, info.uv_h,
             );
             true
+        };
+
+        // One line of UI text, laid out by grapheme like the tab labels.
+        let push_ui_text = |renderer: &mut gpu::LcdTextRendererInstanced, glyphs: &mut font::LcdGlyphAtlas,
+                            emoji: &mut gpu::EmojiRenderer, emoji_atlas: &mut font::emoji::EmojiAtlas,
+                            text: &str, mut x: f32, top: f32, fg: [f32; 4], bg: [f32; 3]| {
+            use unicode_normalization::UnicodeNormalization;
+            use unicode_segmentation::UnicodeSegmentation;
+            use unicode_width::UnicodeWidthStr;
+            for cluster in text.graphemes(true) {
+                let span = cluster.width() as f32 * cell_w;
+                if !push_ui_emoji(emoji, emoji_atlas, cluster, x, top, span) {
+                    for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
+                        glyphs.ensure_glyph(ch);
+                        renderer.push_char_with_bg(ch, x, (top + ascent).round(), fg, bg, 0.0, glyphs);
+                    }
+                }
+                x += span;
+            }
         };
 
         // === Search bar (screen bottom) ===
@@ -8296,8 +7920,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 status.push(format!("{}/{}", search.current_match + 1, search.matches.len()));
             }
             let count = (!status.is_empty()).then(|| status.join("  "))
-                .filter(|label| label.len() + preedit.text().width() + 3 <= cols);
-            let reserved = count.as_ref().map_or(0, |text| text.len() + 1)
+                .filter(|label| label.width() + preedit.text().width() + 3 <= cols);
+            let reserved = count.as_ref().map_or(0, |text| text.width() + 1)
                 + preedit.text().width();
             let budget = cols.saturating_sub(reserved + 2);
             let mut query_cols = 0;
@@ -8308,17 +7932,9 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 query_cols += cluster.width();
             }
             let query = &search.query[start..];
-            for ch in query.chars() {
-                glyph_atlas.ensure_glyph(ch);
-            }
-            text_renderer.push_text_with_bg(
-                query,
-                query_x,
-                bar_y + 4.0 + ascent,
-                [1.0, 1.0, 1.0, 1.0],
-                search_bar_bg,
-                &glyph_atlas,
-            );
+            emoji_renderer.begin();
+            push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                query, query_x, bar_y + 4.0, [1.0, 1.0, 1.0, 1.0], search_bar_bg);
 
             search_column = Some(query_cols + 1);
             if preedit.is_empty() {
@@ -8333,10 +7949,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for ch in match_info.chars() {
                     glyph_atlas.ensure_glyph(ch);
                 }
-                let info_cols: usize = match_info
-                    .chars()
-                    .map(|ch| unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0))
-                    .sum();
+                let info_cols = match_info.width();
                 let info_x = screen_w as f32 - padding - info_cols as f32 * cell_w;
                 text_renderer.push_text_with_bg(
                     &match_info,
@@ -8350,16 +7963,19 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Preedit rendering (IME composition text) ===
         // Only render preedit on the active pane
-        let ime_column = search_column.unwrap_or(grid.cursor_col);
+        let (shown_row, shown_col, shown_visible) = grid.shown_cursor();
+        let ime_column = search_column.unwrap_or(shown_col);
         let ime_left = if search_column.is_some() { 8.0 } else { margin_x };
         let ime_top = if search_column.is_some() {
             content_bottom - cell_h - 4.0
         } else {
-            margin_y + grid.cursor_row as f32 * cell_h
+            margin_y + shown_row as f32 * cell_h
         };
         let mut preedit_start = ime_column;
         let mut preedit_caret = None;
@@ -8400,7 +8016,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 } else {
                     (default_fg, [bg_color.0, bg_color.1, bg_color.2], 0.0)
                 };
-                for ch in glyph.text.nfc() {
+                for ch in glyph.text.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                     glyph_atlas.ensure_glyph(ch);
                     text_renderer.push_char_with_bg(
                         ch, x, (pe_y + ascent).round(), fg, bg, lcd_off, &glyph_atlas,
@@ -8530,7 +8146,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         let span = cluster.width() as f32 * cell_w;
                         if x + span > win_x + win_w - padding { break; }
                         if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, item_y, span) {
-                            for ch in cluster.nfc() {
+                            for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                                 glyph_atlas.ensure_glyph(ch);
                                 text_renderer.push_char_with_bg(
                                     ch, x, baseline_y, text_color, item_bg, 0.0, &glyph_atlas,
@@ -8678,6 +8294,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
             let panel_bg = rgb(UI_PANEL_BG);
             let header_bg = rgb(UI_HEADER_BG);
 
+            emoji_renderer.begin();
             // Header: "Notifications"
             let header_text = "Notifications";
             for ch in header_text.chars() {
@@ -8759,42 +8376,20 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let max_title_cols = ((panel_w - padding * 2.0 - (time_cols as f32 + 1.0) * cell_w)
                     / cell_w) as usize;
                 let title = truncate_to_width(&notif.title, max_title_cols);
-                for ch in title.chars() {
-                    if !font::emoji::is_emoji(ch) {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                }
                 let title_color = match notif.urgency {
                     2 => [1.0, 0.4, 0.4, 1.0],
                     _ => [0.95, 0.95, 1.0, 1.0],
                 };
-                text_renderer.push_text_with_bg(
-                    &title,
-                    title_x,
-                    (item_y + ascent).round(),
-                    title_color,
-                    panel_bg,
-                    &glyph_atlas,
-                );
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    &title, title_x, item_y, title_color, panel_bg);
 
                 // Body (second line, indented)
                 if !notif.body.is_empty() {
                     let body_y = item_y + cell_h;
                     let max_body_cols = ((panel_w - padding * 3.0) / cell_w) as usize;
                     let body = truncate_to_width(&notif.body, max_body_cols);
-                    for ch in body.chars() {
-                        if !font::emoji::is_emoji(ch) {
-                            glyph_atlas.ensure_glyph(ch);
-                        }
-                    }
-                    text_renderer.push_text_with_bg(
-                        &body,
-                        panel_x + padding * 2.0,
-                        (body_y + ascent).round(),
-                        [0.65, 0.65, 0.7, 1.0],
-                        panel_bg,
-                        &glyph_atlas,
-                    );
+                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                        &body, panel_x + padding * 2.0, body_y, [0.65, 0.65, 0.7, 1.0], panel_bg);
                 }
 
                 y += item_h;
@@ -8815,6 +8410,8 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // === Tab bar (drawn directly to screen, outside FBO) ===
@@ -8887,7 +8484,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 for cluster in display_title.graphemes(true) {
                     let span = cluster.width() as f32 * cell_w;
                     if !push_ui_emoji(&mut emoji_renderer, &mut emoji_atlas, cluster, x, tab_bar_y + 3., span) {
-                        for ch in cluster.nfc() {
+                        for ch in cluster.nfc().filter(|&ch| !font::lcd_atlas::is_selector(ch)) {
                             glyph_atlas.ensure_glyph(ch);
                             text_renderer.push_char_with_bg(ch, x, text_baseline_y.round(), fg, char_bg, 0., &glyph_atlas);
                         }
@@ -8956,6 +8553,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
 
             // Pass 2: Text
             text_renderer.begin();
+            emoji_renderer.begin();
             let toast_bg = rgb(UI_TOAST_BG);
 
             // Reset toast_y for text pass
@@ -9024,107 +8622,33 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                 let body_color = [0.7, 0.7, 0.75, 1.0];
 
                 let title_x = toast_x + 8.0;
-                let title_baseline = (toast_y + 4.0 + ascent).round();
                 let title = truncate_to_width(&toast.title, max_chars);
-                for ch in title.chars() {
-                    if !font::emoji::is_emoji(ch) {
-                        glyph_atlas.ensure_glyph(ch);
-                    }
-                }
-                text_renderer.push_text_with_bg(
-                    &title,
-                    title_x,
-                    title_baseline,
-                    title_color,
-                    item_bg,
-                    &glyph_atlas,
-                );
+                push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                    &title, title_x, toast_y + 4.0, title_color, item_bg);
 
                 if !toast.body.is_empty() {
-                    let body_baseline = (toast_y + 4.0 + cell_h + ascent).round();
                     let body = truncate_to_width(&toast.body, max_chars);
-                    for ch in body.chars() {
-                        if !font::emoji::is_emoji(ch) {
-                            glyph_atlas.ensure_glyph(ch);
-                        }
-                    }
-                    text_renderer.push_text_with_bg(
-                        &body,
-                        title_x,
-                        body_baseline,
-                        body_color,
-                        item_bg,
-                        &glyph_atlas,
-                    );
+                    push_ui_text(&mut text_renderer, &mut glyph_atlas, &mut emoji_renderer, &mut emoji_atlas,
+                        &body, title_x, toast_y + 4.0 + cell_h, body_color, item_bg);
                 }
             }
             glyph_atlas.upload_if_dirty(gl);
             text_renderer.flush(gl, &glyph_atlas, screen_w, screen_h);
 
-            // Pass 3: Emoji overlay (render color emoji on top of tofu placeholders)
-            if emoji_atlas.is_available() {
-                emoji_renderer.begin();
-
-                // Reset toast_y for emoji pass
-                let mut emoji_toast_y = toast_bottom;
-                if term.progress.visible().is_some() {
-                    emoji_toast_y -= progress_bar_h + 6.0;
-                }
-
-                for toast in &visible_toasts {
-                    emoji_toast_y -= toast_h + 6.0;
-                    let title = truncate_to_width(&toast.title, max_chars);
-                    let title_y = emoji_toast_y + 4.0;
-
-                    // Scan title for emoji
-                    let mut cx = toast_x + 8.0;
-                    for ch in title.chars() {
-                        let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-                        if font::emoji::is_emoji(ch) {
-                            if let Some(info) = emoji_atlas.ensure_glyph(ch, cell_h as u32) {
-                                let emoji_size = cell_h;
-                                emoji_renderer.push_emoji(
-                                    cx, title_y, emoji_size, emoji_size,
-                                    info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-                                );
-                            }
-                        }
-                        cx += cell_w * cw as f32;
-                    }
-
-                    // Scan body for emoji
-                    if !toast.body.is_empty() {
-                        let body = truncate_to_width(&toast.body, max_chars);
-                        let body_y = emoji_toast_y + 4.0 + cell_h;
-                        let mut cx = toast_x + 8.0;
-                        for ch in body.chars() {
-                            let cw = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(1);
-                            if font::emoji::is_emoji(ch) {
-                                if let Some(info) = emoji_atlas.ensure_glyph(ch, cell_h as u32) {
-                                    let emoji_size = cell_h;
-                                    emoji_renderer.push_emoji(
-                                        cx, body_y, emoji_size, emoji_size,
-                                        info.uv_x, info.uv_y, info.uv_w, info.uv_h,
-                                    );
-                                }
-                            }
-                            cx += cell_w * cw as f32;
-                        }
-                    }
-                }
-                emoji_atlas.upload_if_dirty(gl);
-                emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
-            }
+            emoji_atlas.upload_if_dirty(gl);
+            emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
         }
 
         // Draw text cursor directly to screen (outside FBO cache)
         // This prevents cursor trails in cached content
         if !notification_panel_open {
             text_renderer.begin();
+            // The narrowest grid can be wider than its pane.
+            let pane_cols = ((tab_mgr.active_tab().active_pane().rect.width / cell_w + 0.01) as usize).max(1);
 
             if let Some(ref cm) = term.copy_mode {
                 // Copy mode cursor (yellow outline)
-                let cursor_x = margin_x + cm.cursor_col as f32 * cell_w;
+                let cursor_x = margin_x + cm.cursor_col.min(pane_cols - 1) as f32 * cell_w;
                 let cursor_y = margin_y + cm.cursor_row as f32 * cell_h;
                 let border = 2.0_f32;
                 // Top edge
@@ -9163,21 +8687,33 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     [1.0, 0.8, 0.0, 0.9],
                     &glyph_atlas,
                 );
-            } else if term.scroll_offset == 0 && grid.modes.cursor_visible {
+            } else if term.scroll_offset == 0 && shown_visible
+                // The search bar has its own caret and covers the last row.
+                && (term.search.is_none() || margin_y + (shown_row + 1) as f32 * cell_h
+                    <= content_bottom - cell_h - 8.0)
+            {
                 // Normal cursor (hidden during scrollback display)
                 // In blink mode, toggle visibility with cursor_blink_visible
                 let should_draw = !grid.cursor.blink || cursor_blink_visible;
 
                 if should_draw {
-                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or((grid.cursor_col, false));
+                    let (cursor_col, inside_preedit) = preedit_caret.unwrap_or_else(|| {
+                        let col = if grid.cursor.style == terminal::grid::CursorStyle::Block {
+                            grid.block_cursor_col(shown_row, shown_col)
+                        } else {
+                            shown_col
+                        };
+                        (col, false)
+                    });
+                    let cursor_col = cursor_col.min(pane_cols - 1);
                     let cursor_x = margin_x + cursor_col as f32 * cell_w;
-                    let cursor_y = margin_y + grid.cursor_row as f32 * cell_h;
+                    let cursor_y = margin_y + shown_row as f32 * cell_h;
                     let mut cursor_rgb = if let Some((r, g, b)) = grid.colors.cursor {
                         [r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]
                     } else {
-                        [config_cursor.0, config_cursor.1, config_cursor.2]
+                        rgb_f32(grid.default_colors.cursor)
                     };
-                    let cursor_row = grid.cursor_row;
+                    let cursor_row = shown_row;
 
                     // Draw according to cursor style
                     // Compute actual background under cursor (selection/search/inverse)
@@ -9241,12 +8777,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                         cursor_rgb[0],
                         cursor_rgb[1],
                         cursor_rgb[2],
-                        config_cursor_opacity,
+                        cursor_opacity(cfg.appearance.cursor_opacity),
                     ];
 
                     // A block cursor covers both cells of a wide character.
                     let cursor_cell = grid.cell(cursor_row, cursor_col);
-                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 {
+                    let block_w = if preedit_caret.is_none() && cursor_cell.width == 2 && cursor_col + 1 < pane_cols {
                         cell_w * 2.0
                     } else {
                         cell_w
@@ -9280,11 +8816,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             // (only when not in preedit mode)
                             let cell = cursor_cell;
                             // Hidden text stays hidden under the cursor too.
-                            let hidden = cell.attrs.contains(terminal::grid::CellAttrs::HIDDEN);
+                            let hidden = !ink_visible(cell.attrs, text_blink_visible);
                             let emoji_info = (preedit_caret.is_none() && !hidden
-                                && cell.attrs.contains(terminal::grid::CellAttrs::IS_EMOJI)
+                                && uses_emoji_font(cell)
                                 && emoji_atlas.is_available())
-                            .then(|| emoji_atlas.ensure_grapheme(gl, &cell.grapheme, cell_h as u32))
+                            .then(|| emoji_atlas.ensure_grapheme(&cell.grapheme, cell_h as u32))
                             .flatten();
                             if let Some(info) = emoji_info {
                                 // Color emoji keep their colors on top of the block.
@@ -9296,11 +8832,12 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     emoji_size, emoji_size,
                                     info.uv_x, info.uv_y, info.uv_w, info.uv_h,
                                 );
+                                emoji_atlas.upload_if_dirty(gl);
                                 emoji_renderer.flush(gl, &emoji_atlas, screen_w, screen_h);
                             } else if preedit_caret.is_none() && !hidden {
                                 let neighbor_italic = |col| grid.cell(cursor_row, col).attrs
                                     .contains(terminal::grid::CellAttrs::ITALIC);
-                                if cell.ch() != ' '
+                                if cell.grapheme != " "
                                     || (cursor_col > 0 && neighbor_italic(cursor_col - 1))
                                     || (cursor_col + 1 < grid.cols() && neighbor_italic(cursor_col + 1))
                                 {
@@ -9333,19 +8870,22 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                                     // scissor below clips the result to the cursor block.
                                     let shaped = text_shaper.as_mut()
                                         .filter(|_| cell.width == 1 && cell.ch() != ' ')
-                                        .map(|shaper| shaper.shape_row(
+                                        .map(|shaper| shaper.shape_render_row(
                                             grid.display_row(cursor_row, 0).unwrap(), Some(cursor_col),
                                             term.selection_cols(cursor_row),
                                             &term.get_search_matches_for_display_row(cursor_row),
+                                            Some(&mut glyph_atlas),
                                         ));
                                     draw_block_text(
-                                        &mut text_renderer, &glyph_atlas, grid, shaped,
+                                        &mut text_renderer, &mut glyph_atlas, grid, shaped, Some(&font_data),
                                         BlockText {
-                                            row: cursor_row, cursor: cursor_col, x: cursor_x,
+                                            row: cursor_row, cursor: cursor_col, x: cursor_x, y: cursor_y,
                                             baseline: baseline_y, width: block_w, fg: text_color,
                                             bg: cursor_bg, blink_visible: text_blink_visible,
                                         },
                                     );
+
+                                    glyph_atlas.upload_if_dirty(gl);
 
                                     // Clip glyph to cursor cell to avoid bleeding outside the block
                                     unsafe {
@@ -9389,7 +8929,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                             text_renderer.push_rect(
                                 cursor_x,
                                 cursor_y + cell_h - underline_h,
-                                cell_w,
+                                block_w,
                                 underline_h,
                                 cursor_color,
                                 &glyph_atlas,
@@ -9530,6 +9070,11 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     let saved = drm::SavedCrtc::save(&drm_device, &display_config)?;
                     startup.mark("initial_commit_start");
                     scanout.switch(&drm_device, None, &display_config, frame, safe_start)?;
+                    // The first modeset already contains the PTY output. A virtual
+                    // display can miss it during VT handoff even at the same mode.
+                    // A hidden cursor and an idle PTY may never trigger another flip.
+                    virtual_repaint = drm::hotplug::virtual_repaint_deadline(true,
+                        display_config.connector_handle, &last_connector_snapshot);
                     saved_crtcs.push(saved);
                     pending_initial_modeset = false;
                     startup.mark("modeset");
@@ -9570,12 +9115,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
                     startup.mark("submitted");
                     if scanout.deadline().is_none() { startup.finish(); }
                     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-                    if std::mem::take(&mut reclaim_compiler_heap) {
-                        let _ = std::thread::Builder::new().name("bcon-trim".into()).spawn(|| {
-                            // SAFETY: glibc owns the allocator and synchronizes its arenas.
-                            unsafe { libc::malloc_trim(0); }
-                        });
-                    }
+                    if std::mem::take(&mut reclaim_compiler_heap) { trim_heap(); }
                     latency::presented(scanout.deadline().is_none());
                     for pane in tab_mgr.active_tab_mut().panes.values_mut() {
                         pane.terminal.grid.frame_complete = false;
@@ -9649,6 +9189,7 @@ Install seatd/logind or run as root (or set BCON_BACKEND=vt when root). Error: {
     if !egl_context.context_lost() {
         if let Some(buffer) = spare_fbo { buffer.destroy(gl); }
         if let Some(buffer) = fbo { buffer.destroy(gl); }
+        if let Some(blit) = blitter { blit.destroy(gl); }
         emoji_renderer.destroy(gl);
         image_renderer.destroy(gl);
         ui_renderer.destroy(gl);

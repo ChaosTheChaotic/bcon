@@ -7,6 +7,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.12.0] - 2026-12-27
+
+bcon 1.12.0 improves small text and reduces the memory needed for long terminal histories. On a 200-column terminal, a line of colored Japanese text in scrollback now takes 576 bytes, down from 9,911 bytes in our [ARM64 measurements](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/performance.md#december-22-2026-memory-of-history-fonts-and-shaders).
+
+- Small Japanese characters have clearer stroke spacing. Box drawing, emoji and programming ligatures keep their shape across more font styles.
+- Copy mode preserves selections across scrolling and resizing. The copy shortcut includes off-screen text.
+- New guides cover experimental Fcitx5 input for [Chinese](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/chinese.md) and [Korean](https://github.com/sanohiro/bcon/blob/v1.12.0/docs/korean.md).
+- If you use `bcon@.service`, install the updated unit and restart it after logging out, or reboot. The previous unit limited the capabilities available to login shells even when running commands with `sudo`.
+
+<details>
+<summary>Full list of changes</summary>
+
+### Added
+
+- Diagonal blocks U+1FB3C through U+1FB67 render on the cell grid even if no installed font contains them.
+- Sextant block characters (U+1FB00 through U+1FB3B) render directly on the cell grid, including under a block cursor, even when the font lacks them.
+
+### Changed
+
+- Missing characters share a compact index across font styles. Clearing a large search releases the match index while the search bar is still open.
+- Package builders without pseudo-terminals can run `cargo test --locked -- --skip requires_pty_`. Parser, layout and image tests no longer start a login shell.
+- Japanese monospace fonts and automatically selected Japanese fallbacks use matching native bold faces when available. Variable fonts can use named instances with multiple axes for both shaping and rendering. This keeps the width and weight of faces such as Recursive and Inconsolata consistent.
+- Small Mincho and Gothic text keeps more space between crowded horizontal strokes. Thin strokes in bold kanji stay visible. Small letters, digits and punctuation have more even curves and diagonals.
+- With light hinting and grayscale rendering, thin Mincho horizontals stay clearer and tight kana curves have more even weight. Some dense kanji keep a more even lower edge or gain space between their left and right parts.
+- In grayscale mode, colored text on bright backgrounds retains more of its color at the edges.
+
+- At 14–18 px with light hinting and grayscale rendering, small Japanese curves and voicing marks are clearer in CJK fallback and Japanese monospace primary fonts. Crowded kanji strokes are easier to distinguish in regular and native bold text. At 12–13 px, more regular-weight kanji gain space between strokes while keeping the bottom edge fixed. With ExtraBold and Black variable fonts, synthetic bold and bold italic keep more space inside small Japanese characters.
+- Nerd Font icons leave adjacent text visible, including in bold and italic runs. Progress bar segments with matching Nerd Font glyph names join across cells.
+- Native bold and italic programming fonts can display fixed-width operator ligatures. The renderer respects cursor, selection, search and style boundaries.
+- Color emoji use area-weighted sampling when reduced to narrow cells. Powerline outline separators reuse cached coverage.
+- At 12–32 px with light hinting and grayscale rendering, dark letters, numbers and punctuation keep more consistent stroke weight on light backgrounds.
+- At 12–13 px in grayscale, dense bold italic Han characters in faces with thin horizontal strokes have clearer gaps between strokes.
+- When the preferred emoji font lacks a joined emoji or flag, bcon tries other installed color emoji fonts before showing a single component.
+- Searching history uses less memory. Typing in the search bar avoids redrawing the pane when there are no highlights to clear.
+- History takes far less memory. Lines with colored Japanese text, box characters, links or colored backgrounds shrink from about 10 KB to 0.5 KB at 200 columns, and so do lines already shown on screen. Such output is also processed faster.
+- The color emoji font is no longer copied into memory, and shader compiler data is released after startup. Together this saves about 18 MB with Mesa and Noto Color Emoji.
+- Punctuation shortcuts follow the symbol printed on the key. `Ctrl+Plus`, `Ctrl+Minus` and the vim preset's split now work on JIS, German, UK and other layouts, and `Ctrl+^` on JIS reaches the application.
+- One-cell symbols that a Japanese font draws two cells wide, such as `①` and `※`, shrink to their cell unless a blank follows.
+- Dim text blends toward its background, so it stays fainter than normal text on light themes.
+- A Sixel color register that is redefined no longer recolors pixels already painted. Images from `img2sixel -I` show the right colors.
+- Triple-click selects the whole wrapped line. Double-click stops at a full-width space.
+- `bcon@.service` no longer limits capabilities. Login shells inherited the limit, so even `sudo` could not run `ping`, `ip`, `nft` or `chroot`. Install the new unit and restart the service or reboot to apply it.
+
+### Fixed
+
+- Split panes and tabs can start the same shell as the first pane when `SHELL` or its entry in `PATH` is relative.
+- When a held key starts repeating outside an IME composition, applications using Kitty keyboard events receive a press before repeats and a matching release.
+- Erasing a line of ASCII text clears strokes extending into adjacent rows, including tall vertical bars in Consolas.
+- Kitty feature queries can check another transfer medium between image chunks. A new image ID replaces an interrupted transfer even when the header starts with `m` or omits the default action.
+- At the image limit, a clear or replacement followed by more output in the same read no longer causes bcon to discard a visible image while unused images remain. Resending an image removes its old dependent placements.
+- Disabling notifications discards unfinished OSC 99 messages. Standalone messages leave pending chunks intact, and title and body limits apply across chunks without splitting UTF-8 characters.
+- The copy shortcut includes off-screen text just like `y` in copy mode. Existing selections survive entering copy mode and resizing, and half-page navigation works in a one-row pane.
+- Deleting a Kitty image placement now removes its dependent placements before the next command, so it can release unused pixels and avoid evicting a visible image. Moving a parent restores negative offsets that were clipped at the top or left edge.
+- Wide Hangul fallback characters sit closer to the center of their columns on roomy grids. Fonts with unusually low ascenders such as Nimbus Mono PS make better use of the space above and below each line.
+- Combining accents in bold and italic text follow the base letter in the main font, including under the block cursor. In grayscale, detached accents on tall letters such as ΐ can fit inside the row without moving the baseline.
+- On virtual displays, bcon presents the first terminal screen again after a resolution change or when the first modeset contains terminal output. This lets an idle terminal recover from a missed startup frame.
+- Strikethrough now continues across generated box lines, block elements and Powerline separators. Overlines remain visible over block and Powerline backgrounds.
+
+#### Stability
+
+- Selecting text in history after an alternate-screen application ran at a different width, or searching a row with U+17D8 near its end, could abort bcon.
+- Logging out with several tabs open could abort the login console.
+- Connecting a mouse or touchpad whose name is not valid UTF-8 no longer aborts bcon. The kernel can cut a long Japanese name inside a character.
+- Overwriting a font in your own font directory while bcon uses it no longer ends the terminal. This already covered the emoji font and now covers CJK, symbol, bold, italic and fallback fonts.
+- A program that closes its terminal but keeps running no longer uses a full CPU core while bcon is on another VT.
+- When seatd stops while bcon is on another VT, bcon exits as it does in the foreground instead of using a full CPU core.
+
+#### Output and history
+
+- Copy mode keeps the search bar open when there are no matches, so you can correct the query. Resizing a pane during a search preserves pending jumps and navigation keys.
+- History lines return to compact storage after checking links, navigating in copy mode, following new output or shrinking a pane.
+- Long selections keep both ends when scrolling through the middle or resizing the pane.
+- Closing the other pane while zoomed no longer leaves the remaining pane stuck in zoom mode.
+- Lines that scroll out of a region starting at the top of the screen now enter history. Progress bars and inline terminal interfaces with fixed bottom rows lost them.
+- Without root, splits and tabs start the same shell as the first pane, taken from `$SHELL` or else the account. The first pane also inherits its directory to splits and copies its path when the two differ.
+- Squeezing a pane to one column, for example with a much larger font, no longer removes every wide character from its history.
+- Widening a pane no longer erases zsh output that had no trailing newline.
+- Bytes that cannot start a UTF-8 character appear as `�` instead of vanishing, and a truncated character no longer swallows the newline or escape sequence after it.
+- Selections, search matches and copied text stay on their text while the view or output scrolls.
+- A selection made before copy mode stays on its text when the copy cursor scrolls. Copying no longer returns an older mouse selection instead of the highlighted one.
+- Searching for a single character while output discards old history no longer counts some matches twice.
+- A status query canceled after `ESC` no longer sends a reply.
+
+#### Rendering
+
+- Box lines span both cells when requested with OSC 66, including under a block cursor. Blinking block characters keep their background when the foreground disappears.
+- Heavy, double and mixed box lines now meet at consistent positions across cells, including under the cursor.
+- Opposite block characters now share the same pixel boundary. Bar graphs keep their edge strokes under the block cursor.
+- The cursor stays inside the pane while waiting for text to wrap. A block cursor covers the entire wide character at the right edge.
+- Translucent highlights blend with images underneath them. Box corners no longer miss their outermost pixel.
+- The hardware mouse pointer turns with the display.
+- Cell backgrounds no longer hide undercurls, and underlines are no longer cut by descenders or kanji.
+- Heavy and double box lines join between cells without gaps. Shade blocks blend with the cell background.
+- The character under a block cursor keeps its shape for box drawing, icons and emoji.
+- Accents on capital letters no longer leave specks in the row above or above the first row, and are no longer clipped by edits or scrolling there.
+- Changing the font size after scrolling no longer leaves a strip of old text below the last row.
+- Emoji edges no longer darken, and small emoji are smoother.
+- Vector color emoji (COLR fonts such as Noto-COLRv1, the Fedora default) keep their relative size and position. `🔸` was drawn as large as `🔶`.
+- A character drawn with a fallback font keeps the same typeface in bold and italic.
+- Night light, ICC and HDR settings of a desktop on another virtual terminal no longer tint bcon.
+- In split panes, the cursor and input method popup no longer jump while an application is halfway through a synchronized update.
+- Reloading the configuration updates colors in existing panes and applies new repeat and pointer settings to connected devices.
+- The login banner shows IP addresses for the `\4` and `\6` codes that openSUSE writes.
+
+#### Input
+
+- With `modifyOtherKeys` set to 2, typing shifted letters and punctuation once again sends the printed character.
+- Text committed by the input method arrives in the order it was typed.
+- Keys typed just as fcitx5 stops responding also keep their order.
+- Japanese input works in programs with long Japanese file names. A name cut inside a character disabled it.
+- A custom XKB key that types 64 bytes or more sends exactly its text.
+- Japanese input returns after fcitx5 exits, with any number of panes, and works in pipelines such as `history | fzf` whose first process has ended.
+- A Shift held for a local shortcut or the mouse no longer toggles the input method. The `Ctrl+Shift+J` toggle resets at logout.
+- Dead keys and Compose sequences work in applications that use the Kitty keyboard protocol. Several modified keys, including `Ctrl+Shift+Tab`, `Ctrl+Alt` combinations and JIS and ISO keys, send their expected codes.
+- Uncommenting `[terminal]` in a configuration generated with the `japanese` preset no longer breaks the file.
+
+#### Images
+
+- Composing translucent Kitty animation frames no longer turns bright pixels dark. Repeated faint layers now accumulate equally on upload and frame copy.
+- Sixel images keep their declared background even when the raster contains no painted pixels.
+- Programs that transmit many images in one batch no longer lose the newest ones, and an interrupted transfer no longer blocks later images.
+- Deleting visible Kitty images keeps those in scrollback.
+- A temporary Kitty image that cannot be deleted after reading is displayed instead of dropped.
+- Placing a Kitty image that does not fit a one-row alternate screen or scroll region repaints the pane at once. The text scrolled away but the old row stayed visible until the next output.
+
+### Performance
+
+- Text output stays on the fast path while images remain in history.
+- Large Kitty images sent directly are decoded without blocking input.
+- History rows release temporary memory after they are viewed, searched or copied.
+- Glyph lookups take less time per frame.
+
+</details>
+
 ## [1.11.0] - 2026-12-20
 
 bcon 1.11.0 lets you rearrange running shells without restarting them. Drag tabs to reorder them, drag a divider to resize a split, or double-click it to restore equal sizes. Optional shortcuts let you move a pane into its own tab or join it to a neighboring tab.

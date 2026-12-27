@@ -370,16 +370,16 @@ impl Pty {
             unsafe { cmd.pre_exec(prepare_child_tty); }
             return Self::spawn_command(cmd, pty, term_env, extra_env);
         }
-        let mut cmd = Command::new(&user.shell);
-        let shell_name = user
-            .shell
+        let shell = user_shell(std::env::var_os("SHELL"), Some(user.shell));
+        let mut cmd = Command::new(&shell);
+        let shell_name = shell
             .file_name()
             .unwrap_or_else(|| std::ffi::OsStr::new("sh"));
         cmd.arg0(format!("-{}", shell_name.to_string_lossy()))
             .env("HOME", &user.dir)
             .env("USER", &user.name)
             .env("LOGNAME", &user.name)
-            .env("SHELL", &user.shell);
+            .env("SHELL", &shell);
 
         let home = std::ffi::CString::new(user.dir.as_os_str().as_bytes())?;
         cmd.env_remove("PWD");
@@ -423,8 +423,9 @@ impl Pty {
         let (mut cmd, listener) = if Uid::current().is_root() {
             interactive_login(extra_env)
         } else {
-            let shell = std::env::var_os("SHELL").unwrap_or_else(|| "/bin/sh".into());
-            let name = std::path::Path::new(&shell)
+            let user = User::from_uid(Uid::current()).ok().flatten();
+            let shell = user_shell(std::env::var_os("SHELL"), user.map(|user| user.shell));
+            let name = shell
                 .file_name()
                 .unwrap_or("sh".as_ref());
             let mut cmd = Command::new(&shell);
@@ -465,6 +466,17 @@ impl Pty {
             pty.master.as_raw_fd()
         );
         Ok(Self::from_master(pty.master, child_pid))
+    }
+
+    // Parser and layout tests feed bytes directly and collect replies in
+    // Terminal. No live process owns this descriptor. Exited prevents both
+    // signalling and reaping, and the PID is outside Linux's PID range.
+    #[cfg(test)]
+    pub(super) fn detached() -> Self {
+        let sink = std::fs::File::options().read(true).write(true).open("/dev/null").unwrap();
+        let pty = Self::from_master(sink.into(), Pid::from_raw(i32::MAX));
+        pty.state.set(ChildState::Exited);
+        pty
     }
 
     fn from_master(master: OwnedFd, child_pid: Pid) -> Self {
@@ -581,11 +593,15 @@ impl Pty {
 
     pub fn flush_input(&self) -> Result<()> {
         let mut queue = self.pending_input.borrow_mut();
-        if !queue.is_empty() {
+        let mut budget = 65536;
+        while !queue.is_empty() && budget > 0 {
             let bytes = queue.as_slices().0;
-            let n = self.try_write(&bytes[..bytes.len().min(65536)])?;
+            let n = self.try_write(&bytes[..bytes.len().min(budget)])?;
+            if n == 0 { break; }
             queue.drain(..n);
+            budget -= n;
         }
+        if queue.is_empty() && queue.capacity() > 4096 { queue.shrink_to(4096); }
         Ok(())
     }
 
@@ -700,7 +716,7 @@ impl Pty {
             && Self::process_uids(pid) == Some((uid.as_raw(), uid.as_raw()));
         if !foreground() { return None; }
         let user = User::from_uid(uid).ok()??;
-        let shell = std::fs::metadata(user.shell).ok()?;
+        let shell = std::fs::metadata(user_shell(std::env::var_os("SHELL"), Some(user.shell))).ok()?;
         let exe = std::fs::metadata(format!("/proc/{pid}/exe")).ok()?;
         if (shell.dev(), shell.ino()) != (exe.dev(), exe.ino()) { return None; }
         let dir = std::fs::OpenOptions::new().read(true)
@@ -781,23 +797,28 @@ impl Pty {
     /// Line-oriented password prompts suppress echo. Full-screen TUIs also
     /// disable echo but normally select noncanonical input. A privileged
     /// foreground job must never receive keys through a user's input method.
-    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+    pub fn ime_group(&self) -> Option<i32> {
         let mut settings = std::mem::MaybeUninit::uninit();
         if unsafe { libc::tcgetattr(self.master_fd(), settings.as_mut_ptr()) } != 0 {
-            return false;
+            return None;
         }
         let flags = unsafe { settings.assume_init() }.c_lflag;
         if flags & (libc::ICANON | libc::ECHO) == libc::ICANON {
-            return false;
+            return None;
         }
-        let Some(group) = self.foreground_group() else { return false };
+        self.foreground_group()
+    }
+
+    pub fn ime_foreground_allowed(&self, owner: u32) -> bool {
+        let Some(group) = self.ime_group() else { return false };
         // A pipeline can have different credentials in each process.
-        // The group leader alone does not identify the terminal reader.
-        let mut leader = false;
+        // The group leader alone does not identify the terminal reader, and
+        // it may already have exited (`history | fzf`). Require any member.
+        let mut found = false;
         for_group_member(group, |pid| {
-            leader |= pid == group;
+            found = true;
             Self::process_uids(pid) == Some((owner, owner))
-        }) && leader && self.foreground_group() == Some(group)
+        }) && found && self.foreground_group() == Some(group)
     }
 
     /// Read fresh credentials for each check. Linux puts Uid near the
@@ -813,9 +834,9 @@ impl Pty {
 
     fn parse_uids(status: &[u8]) -> Option<(u32, u32)> {
         let end = memchr::memrchr(b'\n', status)?;
-        let status = std::str::from_utf8(&status[..end]).ok()?;
-        let line = status.lines().find_map(|line| line.strip_prefix("Uid:"))?;
-        let mut ids = line.split_ascii_whitespace();
+        // The kernel cuts long names at 15 bytes, even inside a character.
+        let line = status[..end].split(|&b| b == b'\n').find_map(|line| line.strip_prefix(b"Uid:"))?;
+        let mut ids = std::str::from_utf8(line).ok()?.split_ascii_whitespace();
         Some((ids.next()?.parse().ok()?, ids.next()?.parse().ok()?))
     }
 
@@ -833,6 +854,30 @@ impl Pty {
             .into_string()
             .ok()
     }
+}
+
+/// Shell for panes of a rootless bcon. Splits and tabs start the same one
+/// as the first pane. `shell_directory` needs the path of a bare name.
+fn user_shell(env: Option<std::ffi::OsString>, account: Option<std::path::PathBuf>) -> std::path::PathBuf {
+    let shell = env.map(Into::into).into_iter().chain(account)
+        .find(|shell: &std::path::PathBuf| !shell.as_os_str().is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    if shell.is_absolute() { return shell; }
+    resolve_shell(shell, std::env::var_os("PATH").as_deref())
+}
+
+fn resolve_shell(mut shell: std::path::PathBuf, path: Option<&std::ffi::OsStr>) -> std::path::PathBuf {
+    if !shell.as_os_str().as_bytes().contains(&b'/') {
+        let Some(path) = path else { return shell };
+        let Some(found) = std::env::split_paths(path)
+            .map(|dir| dir.join(&shell))
+            .find(|file| file.is_file() && nix::unistd::access(file, nix::unistd::AccessFlags::X_OK).is_ok())
+        else { return shell };
+        shell = found;
+    }
+    // Splits change directory before exec. Anchor relative paths here and
+    // preserve symlink names such as sh, which select the shell's behavior.
+    std::path::absolute(&shell).unwrap_or(shell)
 }
 
 pub(crate) fn fd_has_unread_bytes(fd: RawFd) -> bool {
@@ -1089,6 +1134,7 @@ mod tests {
         assert_eq!(Pty::parse_uids(b"Uid: 1000 1000"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000 bad 1000 1000\n"), None);
         assert_eq!(Pty::parse_uids(b"Uid: 1000\n"), None);
+        assert_eq!(Pty::parse_uids(b"Name:\tab\xe6\x97\nUid:\t1000\t1000\t0\t0\nGid:"), Some((1000, 1000)));
         assert_eq!(
             Pty::process_uids(std::process::id() as i32),
             Some((Uid::current().as_raw(), Uid::effective().as_raw())),
@@ -1116,11 +1162,11 @@ mod tests {
     }
 
     #[test]
-    fn pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
+    fn requires_pty_child_restores_interrupts_ignored_and_blocked_by_launcher() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "kill -INT $$; exit 42"]);
         unsafe {
             cmd.pre_exec(|| {
@@ -1139,12 +1185,39 @@ mod tests {
         Ok(())
     }
 
+    /// `history | fzf` and `cmd | vim -` keep reading the terminal after the
+    /// first command, which names the process group, has exited.
     #[test]
-    fn dropping_scroll_reader_unblocks_a_full_relay() -> Result<()> {
+    fn requires_pty_ime_stays_available_after_the_pipeline_leader_exits() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("bash");
+        cmd.args(["--norc", "-c", "set -m; stty raw -echo; true | sleep 5"]);
+        unsafe { cmd.pre_exec(prepare_child_tty); }
+        let pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let group = loop {
+            assert!(std::time::Instant::now() < deadline, "pipeline did not start");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            let Some(group) = pty.foreground_group() else { continue };
+            if group == pty.child_pid.as_raw() || std::path::Path::new(&format!("/proc/{group}")).exists() { continue; }
+            let mut members = 0;
+            for_group_member(group, |_| { members += 1; true });
+            if members == 1 { break group; }
+        };
+        let uid = Uid::effective().as_raw();
+        assert!(!pty.ime_foreground_allowed(uid + 1));
+        assert!(pty.ime_foreground_allowed(uid), "IME refused for group {group}");
+        Ok(())
+    }
+
+    #[test]
+    fn requires_pty_dropping_scroll_reader_unblocks_a_full_relay() -> Result<()> {
+        let pair = open_pty(&Winsize {
+            ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
+        })?;
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "exec head -c 1048576 /dev/zero"]);
         unsafe { cmd.pre_exec(prepare_child_tty); }
         let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
@@ -1160,11 +1233,11 @@ mod tests {
     }
 
     #[test]
-    fn scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
+    fn requires_pty_scroll_reader_keeps_tail_after_child_exit() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
-        let mut cmd = Command::new("/bin/sh");
+        let mut cmd = Command::new("sh");
         cmd.args(["-c", "head -c 131072 /dev/zero && printf tail"]);
         let mut pty = Pty::spawn_command(cmd, pair, "xterm", &[])?;
         pty.short_reads = 4;
@@ -1189,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn scroll_reader_returns_to_direct_reads_and_preserves_input() -> Result<()> {
+    fn requires_pty_scroll_reader_returns_to_direct_reads_and_preserves_input() -> Result<()> {
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
@@ -1220,8 +1293,8 @@ mod tests {
     }
 
     #[test]
-    fn prefetch_preserves_pending_bytes_and_frame_boundary() -> Result<()> {
-        let mut term = crate::terminal::Terminal::new(8, 3)?;
+    fn requires_pty_prefetch_preserves_pending_bytes_and_frame_boundary() -> Result<()> {
+        let mut term = crate::terminal::Terminal::for_test(8, 3);
         let pair = open_pty(&Winsize {
             ws_row: 3, ws_col: 8, ws_xpixel: 80, ws_ypixel: 60,
         })?;
@@ -1303,6 +1376,47 @@ mod tests {
             println!("{name} from start p50 {:?} p95 {:?}", times[49], times[94]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn rootless_shell_selection() {
+        let shell = |env: Option<&str>, account: Option<&str>|
+            user_shell(env.map(Into::into), account.map(Into::into)).to_str().unwrap().to_owned();
+        assert_eq!(shell(Some("/bin/fish"), Some("/bin/bash")), "/bin/fish");
+        assert_eq!(shell(None, Some("/bin/bash")), "/bin/bash");
+        assert_eq!(shell(Some(""), Some("")), "/bin/sh");
+        assert_eq!(shell(None, None), "/bin/sh");
+        assert!(shell(Some("sh"), None).ends_with("/sh"));
+        assert_eq!(shell(Some("no-such-shell"), None), "no-such-shell");
+    }
+
+    #[test]
+    fn rootless_shell_is_resolved_before_the_pane_changes_directory() {
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(user_shell(Some("./bin/sh".into()), None), cwd.join("bin/sh"));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("sh")).unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        std::os::unix::fs::symlink(std::env::current_exe().unwrap(), bin.join("sh")).unwrap();
+        let paths = std::env::join_paths([dir.path(), &bin]).unwrap();
+        assert_eq!(resolve_shell("sh".into(), Some(&paths)), bin.join("sh"));
+    }
+
+    #[test]
+    fn requires_pty_rootless_panes_share_one_shell() {
+        let uid = Uid::current();
+        if uid.is_root() { return; }
+        let size = Winsize { ws_col: 80, ws_row: 24, ws_xpixel: 800, ws_ypixel: 480 };
+        let first = Pty::spawn(80, 24, "xterm").unwrap();
+        let split = Pty::spawn_as_user(size, "xterm", &[], uid.as_raw(), None).unwrap();
+        let exe = |pty: &Pty| std::fs::metadata(format!("/proc/{}/exe", pty.child_pid)).map(|m| m.ino()).unwrap();
+        assert_eq!(exe(&first), exe(&split));
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while first.shell_directory().is_none() {
+            assert!(std::time::Instant::now() < until, "no directory for the first pane");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     }
 
     #[test]

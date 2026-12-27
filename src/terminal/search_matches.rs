@@ -7,15 +7,35 @@ type Hit = (usize, usize, usize, usize);
 #[derive(Debug)]
 struct Run {
     index: usize,
-    first: Hit,
-    stride: usize,
+    row: usize,
+    last: usize,
+    // Grid columns are bounded by u16::MAX, even across a resize.
+    start: u16,
+    end: u16,
+    stride: u16,
 }
 
 impl Run {
+    fn new(index: usize, (row, start, last, end): Hit, stride: u16) -> Self {
+        debug_assert!(u16::try_from(start).is_ok() && u16::try_from(end).is_ok());
+        Self {
+            index,
+            row,
+            last,
+            start: start as u16,
+            end: end as u16,
+            stride,
+        }
+    }
+
     fn at(&self, i: usize) -> Hit {
-        let delta = (i - self.index) * self.stride;
-        let (r, a, s, b) = self.first;
-        (r, a + delta, s, b + delta)
+        let delta = (i - self.index) * usize::from(self.stride);
+        (
+            self.row,
+            usize::from(self.start) + delta,
+            self.last,
+            usize::from(self.end) + delta,
+        )
     }
 }
 
@@ -39,13 +59,19 @@ impl SearchMatches {
     }
 
     pub(super) fn clear(&mut self) {
-        self.runs.clear();
+        // Reuse ordinary result buffers, but don't pin a large index
+        // in a pane after editing or clearing a dense query.
+        if self.runs.capacity() * std::mem::size_of::<Run>() > 1024 * 1024 {
+            self.runs = VecDeque::new();
+        } else {
+            self.runs.clear();
+        }
         self.end = 0;
     }
 
     pub(super) fn expire_before(&mut self, row: u64) -> usize {
         let before = self.start();
-        while self.runs.front().is_some_and(|r| (r.first.0 as u64) < row) {
+        while self.runs.front().is_some_and(|r| (r.row as u64) < row) {
             self.runs.pop_front();
         }
         self.start() - before
@@ -60,10 +86,10 @@ impl SearchMatches {
     pub(super) fn push_back(&mut self, hit: Hit) {
         let (row, a, last, b) = hit;
         if let Some(run) = self.runs.back_mut() {
-            let (r, x, s, y) = run.first;
+            let (r, x, s, y) = run.at(run.index);
             if row == last && row == r && r == s && a >= x && b >= y && a - x == b - y {
                 if self.end == run.index + 1 {
-                    run.stride = a - x;
+                    run.stride = (a - x) as u16;
                 }
                 if run.at(self.end) == hit {
                     self.end += 1;
@@ -71,11 +97,7 @@ impl SearchMatches {
                 }
             }
         }
-        self.runs.push_back(Run {
-            index: self.end,
-            first: hit,
-            stride: 0,
-        });
+        self.runs.push_back(Run::new(self.end, hit, 0));
         self.end += 1;
     }
 
@@ -90,11 +112,8 @@ impl SearchMatches {
             if offset == a + 1 {
                 self.push_back((row, a, row, a + 1));
             } else {
-                self.runs.push_back(Run {
-                    index: self.end,
-                    first: (row, a, row, a + 1),
-                    stride: 1,
-                });
+                self.runs
+                    .push_back(Run::new(self.end, (row, a, row, a + 1), 1));
                 self.end += offset - a;
             }
         }
@@ -124,7 +143,7 @@ impl SearchMatches {
     }
 
     pub(super) fn partition_point(&self, pred: impl Fn(&Hit) -> bool) -> usize {
-        let next = self.runs.partition_point(|r| pred(&r.first));
+        let next = self.runs.partition_point(|r| pred(&r.at(r.index)));
         if next == 0 {
             return 0;
         }
@@ -169,4 +188,19 @@ fn indexed_hits_survive_partial_truncation_and_row_eviction() {
         hits,
         [(1, 0, 1, 1), (1, 2, 1, 3), (1, 4, 1, 5), (1, 6, 1, 7)]
     );
+}
+
+#[test]
+fn clearing_dense_results_releases_the_large_index() {
+    let mut matches = SearchMatches::default();
+    let line = b"xx ".repeat(40);
+    for row in 0..10_000 {
+        matches.ascii_hits(row, &line, b'x');
+    }
+    assert_eq!(matches.len(), 800_000);
+    assert!(matches.allocated_bytes() > 8 * 1024 * 1024);
+    matches.clear();
+    assert_eq!(matches.allocated_bytes(), 0);
+    matches.push_back((1, 2, 1, 3));
+    assert_eq!(matches.get(0), Some((1, 2, 1, 3)));
 }

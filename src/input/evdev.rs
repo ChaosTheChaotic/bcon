@@ -175,11 +175,38 @@ pub struct RawKeyEvent {
 }
 
 impl RawKeyEvent {
+    /// Release of no particular key, sent with this event's modifier state.
+    pub fn other_release(&self) -> Self {
+        Self { keysym: 0, keycode: 0, utf8: Default::default(), alternate: None, keypad: None,
+            is_press: false, action: KeyAction::Release, ..self.clone() }
+    }
+
     /// Configured bindings use Ctrl, Shift and Alt only. A repeat must
     /// still match the original press, even though PTY text follows XKB.
     pub fn matches_binding(&self, keys: &crate::config::ParsedKeybinds) -> bool {
-        !self.mods_super && !self.repeat_chord_changed
-            && keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, self.keycode, self.keysym)
+        !self.mods_super && !self.repeat_chord_changed && self.binding_codes().any(|code|
+            keys.matches(self.mods_ctrl, self.mods_shift, self.mods_alt, code, self.keysym))
+    }
+
+    /// US positions this key stands for in a binding. Punctuation moves
+    /// between layouts, so follow the symbol on the key. Keep the US position
+    /// too unless the key is labelled with other bindable punctuation or, as
+    /// on JIS, with @ or ^, which have control codes of their own.
+    pub fn binding_codes(&self) -> impl Iterator<Item = u32> {
+        let label = self.alternate.filter(|_| self.keypad.is_none())
+            .and_then(|keys| char::from_u32(keys.unshifted));
+        let named = match label {
+            Some('[') => Some(26),
+            Some(']') => Some(27),
+            Some('\\') => Some(43),
+            Some('-') => Some(12),
+            Some('=' | '+') => Some(13),
+            Some(_) if self.keysym == u32::from(b'+') => Some(13),
+            _ => None,
+        };
+        let moved = matches!(self.keycode, 12 | 13 | 26 | 27 | 43)
+            && matches!(label, Some('[' | ']' | '\\' | '-' | '=' | '@' | '^'));
+        named.into_iter().chain((!moved && named != Some(self.keycode)).then_some(self.keycode))
     }
 
     /// Hide on printable input, including shifted text, while leaving
@@ -297,14 +324,16 @@ impl AlternateKeys {
     fn from_layout(mods: &ModifierState, code: u32, shift: bool) -> Option<Self> {
         // evdev positions on the standard PC-101 layout.
         let physical = match code {
-            2..=13 => b"1234567890-="[(code - 2) as usize],
-            16..=27 => b"qwertyuiop[]"[(code - 16) as usize],
-            30..=41 => b"asdfghjkl;'`"[(code - 30) as usize],
-            43..=53 => b"\\zxcvbnm,./"[(code - 43) as usize],
-            57 => b' ',
-            _ => return None,
-        } as u32;
-        let key = xkb::Keycode::new(code + 8);
+            2..=13 => Some(b"1234567890-="[(code - 2) as usize]),
+            16..=27 => Some(b"qwertyuiop[]"[(code - 16) as usize]),
+            30..=41 => Some(b"asdfghjkl;'`"[(code - 30) as usize]),
+            43..=53 => Some(b"\\zxcvbnm,./"[(code - 43) as usize]),
+            57 => Some(b' '),
+            86 => Some(b'<'), // ISO key beside left Shift
+            // JIS Ro and Yen, ABNT and others have no US position.
+            _ => None,
+        }.map(u32::from);
+        let key = xkb::Keycode::new(code.checked_add(8)?);
         let group = mods.state.key_get_layout(key);
         let symbol = |level| {
             let [sym] = mods.keymap.key_get_syms_by_level(key, group, level) else { return None };
@@ -315,7 +344,7 @@ impl AlternateKeys {
         Some(Self {
             unshifted,
             shifted: if shift { symbol(1).filter(|&c| c != unshifted) } else { None },
-            physical: (physical != unshifted).then_some(physical),
+            physical: physical.filter(|&p| p != unshifted),
         })
     }
 }
@@ -341,11 +370,11 @@ fn apply_current_mods(event: &mut RawKeyEvent, mods: &ModifierState) {
 /// computed at the initial press.
 fn refresh_repeat(event: &mut RawKeyEvent, mods: &ModifierState) {
     let pressed = event.chord();
-    let xkb_keycode = xkb::Keycode::new(event.keycode + 8);
+    let xkb_keycode = xkb::Keycode::new(event.keycode.saturating_add(8));
     let raw = mods.state.key_get_one_sym(xkb_keycode).raw();
     event.keypad = kitty_keypad(raw).map(|_| raw);
     event.keysym = normalize_keypad_navigation(raw);
-    event.utf8 = mods.state.key_get_utf8(xkb_keycode).into();
+    event.utf8 = super::layout::key_utf8(&mods.state, xkb_keycode).into();
     event.xkb_state = mods.serialize();
     apply_current_mods(event, mods);
     event.repeat_chord_changed = pressed != event.chord();
@@ -484,11 +513,20 @@ const KEY_RIGHTSHIFT: u32 = 54;
 const KEY_LEFTALT: u32 = 56;
 const KEY_RIGHTALT: u32 = 100;
 
+/// Name for log messages. `Device::name` panics unless it is UTF-8, and
+/// the kernel cuts long names at a byte limit, even inside a character.
+fn device_name(device: &LibinputDevice) -> String {
+    use input::AsRaw;
+    // SAFETY: libinput returns a C string that lives as long as the device.
+    unsafe { std::ffi::CStr::from_ptr(input::ffi::libinput_device_get_name(device.as_raw_mut())) }
+        .to_string_lossy().into_owned()
+}
+
 /// Apply touchpad-related libinput settings to a device
 fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
     // Tap-to-click
     if device.config_tap_finger_count() > 0 {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) = device.config_tap_set_enabled(mouse_config.tap_to_click) {
             warn!("Failed to set tap-to-click on '{}': {:?}", name, e);
         } else {
@@ -501,7 +539,7 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 
     // Natural scrolling
     if device.config_scroll_has_natural_scroll() {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) =
             device.config_scroll_set_natural_scroll_enabled(mouse_config.natural_scroll)
         {
@@ -513,7 +551,7 @@ fn configure_touchpad(device: &mut LibinputDevice, mouse_config: &MouseConfig) {
 
     // Disable-while-typing
     if device.config_dwt_is_available() {
-        let name = device.name().to_string();
+        let name = device_name(device);
         if let Err(e) = device.config_dwt_set_enabled(mouse_config.disable_while_typing) {
             warn!("Failed to set dwt on '{}': {:?}", name, e);
         } else if mouse_config.disable_while_typing {
@@ -562,6 +600,7 @@ pub struct EvdevKeyboard {
     gesture: Option<(LibinputDevice, Gesture)>,
     /// Mouse/touchpad configuration, retained to apply to hotplugged devices
     mouse_config: MouseConfig,
+    pointing_devices: Vec<LibinputDevice>,
     /// Display rotation in clockwise degrees (0/90/180/270).
     /// `mouse_x`/`mouse_y` are kept in *physical* framebuffer coordinates
     /// (libinput delivers events that way), and are transformed to *logical*
@@ -657,6 +696,7 @@ impl EvdevKeyboard {
             repeat_delay_ms: kb_config.repeat_delay,
             repeat_rate_ms: kb_config.repeat_rate,
             mouse_config: mouse_config.clone(),
+            pointing_devices: Vec::new(),
             stream: 0,
             source: None,
             last_wheel_us: None,
@@ -672,8 +712,11 @@ impl EvdevKeyboard {
     }
 
     pub fn resize_display(&mut self, w: u32, h: u32, speed: f64) -> (f64, f64) {
-        self.mouse_x = (self.mouse_x * w as f64 / self.screen_width).clamp(0., (w - 1) as f64);
-        self.mouse_y = (self.mouse_y * h as f64 / self.screen_height).clamp(0., (h - 1) as f64);
+        let (w, h) = (w.max(1), h.max(1));
+        let speed = if speed.is_finite() { speed } else { 1. };
+        (self.mouse_x, self.mouse_y) = panel_position(
+            self.mouse_x * w as f64 / self.screen_width.max(1.),
+            self.mouse_y * h as f64 / self.screen_height.max(1.), w as f64, h as f64);
         self.screen_width = w as f64;
         self.screen_height = h as f64;
         self.mouse_speed = if (speed - 1.).abs() <= f64::EPSILON {
@@ -687,6 +730,17 @@ impl EvdevKeyboard {
             speed.max(0.1)
         };
         self.logical_mouse()
+    }
+
+    pub fn reload(&mut self, keyboard: &KeyboardInputConfig, mouse: &MouseConfig) {
+        if self.repeat_delay_ms != keyboard.repeat_delay || self.repeat_rate_ms != keyboard.repeat_rate {
+            self.cancel_repeat();
+            self.repeat_delay_ms = keyboard.repeat_delay;
+            self.repeat_rate_ms = keyboard.repeat_rate;
+        }
+        self.mouse_config = mouse.clone();
+        self.resize_display(self.screen_width as u32, self.screen_height as u32, mouse.speed);
+        for device in &mut self.pointing_devices { configure_touchpad(device, mouse); }
     }
 
     pub fn has_pointer(&self) -> bool {
@@ -744,12 +798,12 @@ impl EvdevKeyboard {
                 if let input::event::KeyboardEvent::Key(key_event) = kb_event {
                     let evdev_code = key_event.key();
                     // evdev keycode -> xkb keycode (evdev + 8)
-                    let xkb_keycode = xkb::Keycode::new(evdev_code + 8);
+                    let xkb_keycode = xkb::Keycode::new(evdev_code.saturating_add(8));
                     let key_state = key_event.key_state();
 
                     // Get keysym and UTF-8 (before state update)
                     let sym = self.mods.state.key_get_one_sym(xkb_keycode);
-                    let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
+                    let utf8 = super::layout::key_utf8(&self.mods.state, xkb_keycode);
 
                     // Update xkb state
                     let direction = match key_state {
@@ -801,7 +855,7 @@ impl EvdevKeyboard {
                 Event::Keyboard(kb_event) => {
                     if let input::event::KeyboardEvent::Key(key_event) = kb_event {
                         let evdev_code = key_event.key();
-                        let xkb_keycode = xkb::Keycode::new(evdev_code + 8);
+                        let xkb_keycode = xkb::Keycode::new(evdev_code.saturating_add(8));
                         let key_state = key_event.key_state();
 
                         // Only the first press and final release on this seat
@@ -810,7 +864,7 @@ impl EvdevKeyboard {
 
                         // Get keysym and UTF-8 (before state update)
                         let sym = self.mods.state.key_get_one_sym(xkb_keycode);
-                        let utf8 = self.mods.state.key_get_utf8(xkb_keycode);
+                        let utf8 = super::layout::key_utf8(&self.mods.state, xkb_keycode);
                         // IME (fcitx5) expects the modifier state *before*
                         // this event, following the X11 convention. Shift-tap
                         // toggles rely on the release carrying Shift.
@@ -865,9 +919,8 @@ impl EvdevKeyboard {
                         if key_state == KeyState::Pressed {
                             if self.repeat_rate_ms != 0 && self.mods.keymap.key_repeats(xkb_keycode) {
                                 let now = Instant::now();
-                                let first_repeat =
-                                    now + Duration::from_millis(self.repeat_delay_ms);
-                                self.repeating = Some((first_repeat, raw_event.clone()));
+                                self.repeating = now.checked_add(Duration::from_millis(self.repeat_delay_ms))
+                                    .map(|first| (first, raw_event.clone()));
                             }
                         } else if self.repeating.as_ref().is_some_and(|(_, e)| e.keycode == evdev_code) {
                             self.repeating = None;
@@ -1011,9 +1064,10 @@ impl EvdevKeyboard {
                 Event::Device(dev_event) => match dev_event {
                     DeviceEvent::Added(ev) => {
                         let mut device = ev.device();
-                        debug!("Input device added: {:?}", device.name());
+                        debug!("Input device added: {:?}", device_name(&device));
                         if device.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers += 1;
+                            self.pointing_devices.push(device.clone());
                         }
                         if device.has_capability(input::DeviceCapability::Keyboard)
                             && device.keyboard_has_key(88) == Ok(true) {
@@ -1030,10 +1084,11 @@ impl EvdevKeyboard {
                         }
                     }
                     DeviceEvent::Removed(ev) => {
-                        debug!("Input device removed: {:?}", ev.device().name());
+                        debug!("Input device removed: {:?}", device_name(&ev.device()));
                         let removed = ev.device();
                         if removed.has_capability(input::DeviceCapability::Pointer) {
                             self.pointers = self.pointers.saturating_sub(1);
+                            self.pointing_devices.retain(|device| device != &removed);
                         }
                         // Some backends emit a normal gesture end immediately
                         // before removal, even with fingers still down.
@@ -1100,7 +1155,11 @@ impl EvdevKeyboard {
                 let repeat_interval = Duration::from_millis(self.repeat_rate_ms);
                 // Update next repeat time
                 let late = now.duration_since(*next_repeat).as_nanos() % repeat_interval.as_nanos();
-                *next_repeat = now + repeat_interval - Duration::from_nanos(late as u64);
+                if let Some(next) = now.checked_add(repeat_interval - Duration::from_nanos(late as u64)) {
+                    *next_repeat = next;
+                } else {
+                    self.repeating = None;
+                }
             }
         }
 
@@ -1139,7 +1198,10 @@ impl EvdevKeyboard {
         self.confirm_keyboards = 0;
         info!("Suspending libinput");
         self.keyboards.clear();
+        self.pointing_devices.clear();
         self.input.suspend();
+        // Discard synthesized releases and removals before accepting a new seat.
+        self.input.by_ref().for_each(drop);
         self.reset_transient_input();
     }
 
@@ -1204,7 +1266,8 @@ impl EvdevKeyboard {
 // Store a bounded position even for absolute devices. Otherwise the next
 // relative motion must cross the off-screen distance before the cursor moves.
 fn panel_position(x: f64, y: f64, width: f64, height: f64) -> (f64, f64) {
-    (x.clamp(0., (width - 1.).max(0.)), y.clamp(0., (height - 1.).max(0.)))
+    let bound = |v: f64, size: f64| if v.is_nan() { 0. } else { v.clamp(0., (size - 1.).max(0.)) };
+    (bound(x, width), bound(y, height))
 }
 
 pub(crate) fn physical_to_logical_point(
@@ -1234,6 +1297,11 @@ fn logical_to_physical_delta(dx: f64, dy: f64, rotation: u32) -> (f64, f64) {
         270 => (dy, -dx),
         _ => (dx, dy),
     }
+}
+
+#[test]
+fn bad_pointer_samples_cannot_poison_later_motion() {
+    assert_eq!(panel_position(f64::NAN, f64::INFINITY, 0., 100.), (0., 99.));
 }
 
 #[test]
@@ -1595,8 +1663,12 @@ pub fn keysym_to_bytes_with_mods(
     if config.modify_other_keys != 0 && has_mods && config.kitty_flags == 0 {
         let code = xkb::keysym_to_utf32(sym);
         let special = matches!(code, 8 | 9 | 13 | 27 | 127);
-        if (config.modify_other_keys >= 2 && (code >= 32 || special))
-            || (ctrl && (special || (shift && code >= 32) || code == 32))
+        // Level one leaves chords with a standard control code alone.
+        let control = utf8.starts_with(|c: char| c.is_control())
+            || char::from_u32(code).is_some_and(|c| ctrl_byte(c).is_some() || matches!(c, '3'..='8'));
+        if (config.modify_other_keys >= 2 && (special || code == 32 || (code > 32 && (ctrl || alt))))
+            || (raw == keysyms::KEY_Return && (ctrl || shift)) || (raw == keysyms::KEY_Tab && ctrl)
+            || (ctrl && code >= 32 && raw < 0x100 && ((shift && code != 32) || !control))
         {
             return format!("\x1b[27;{mod_code};{code}~").into_bytes();
         }
@@ -1610,11 +1682,11 @@ pub fn keysym_to_bytes_with_mods(
     // LNM affects legacy Return only. Negotiated reports above already
     // encode the key, including a distinct keypad Enter when requested.
     if config.linefeed_newline && matches!(raw, keysyms::KEY_Return | keysyms::KEY_KP_Enter) {
-        return if alt && !ctrl { b"\x1b\r\n".to_vec() } else { b"\r\n".to_vec() };
+        return if alt { b"\x1b\r\n".to_vec() } else { b"\r\n".to_vec() };
     }
 
     // Shift+Tab is back-tab (CBT) in xterm.
-    if raw == keysyms::KEY_Tab && shift && !ctrl {
+    if raw == keysyms::KEY_Tab && shift {
         return if alt { b"\x1b\x1b[Z".to_vec() } else { b"\x1b[Z".to_vec() };
     }
 
@@ -1631,7 +1703,7 @@ pub fn keysym_to_bytes_with_mods(
     }
 
     // Alt + character (ESC prefix)
-    if alt && !ctrl {
+    if alt {
         let base = keysym_to_bytes(sym, utf8);
         if !base.is_empty() {
             let mut result = vec![0x1b];
@@ -1802,6 +1874,15 @@ fn encode_kitty_keyboard(
             return Some(format!("\x1b[{}u", code).into_bytes());
         }
         // No modifiers and not all_keys and not release: use legacy encoding
+        return None;
+    }
+
+    // Ctrl+_ on the JIS Ro key would read as Ctrl+Shift+\ without the
+    // shifted code. Keep the control byte that applications bind to undo.
+    if raw == keysyms::KEY_underscore && ctrl && !alt && !super_key && !all_keys
+        && config.kitty_flags & 4 == 0 && action != KeyAction::Release
+        && config.alternate.is_some_and(|keys| keys.unshifted == '\\' as u32)
+    {
         return None;
     }
 
@@ -2611,5 +2692,154 @@ mod modifier_state_tests {
         );
         assert_eq!(esc, b"\x1b[27;1u");
         assert_eq!(left, b"\x1b[D");
+    }
+}
+
+#[cfg(test)]
+mod layout_encoding_tests {
+    use super::*;
+
+    fn keymap(layout: &str) -> xkb::Keymap {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        xkb::Keymap::new_from_names(&context, "", "", layout, "", None, xkb::COMPILE_NO_FLAGS).unwrap()
+    }
+
+    /// Run a physical chord through XKB and the encoder, as process_raw_events does.
+    fn chord(layout: &str, held: &[u32], code: u32, base: KeyboardConfig) -> String {
+        let mut mods = ModifierState::new(keymap(layout));
+        for k in held { mods.update_key(xkb::Keycode::new(k + 8), xkb::KeyDirection::Down); }
+        let key = xkb::Keycode::new(code + 8);
+        let sym = mods.state.key_get_one_sym(key);
+        let text = mods.state.key_get_utf8(key);
+        let (shift, ctrl, alt) = mods.current();
+        let cfg = KeyboardConfig { alternate: AlternateKeys::from_layout(&mods, code, shift), ..base };
+        String::from_utf8(keysym_to_bytes_with_mods(
+            xkb::Keysym::new(normalize_keypad_navigation(sym.raw())), &text, ctrl, alt, shift, &cfg)).unwrap()
+    }
+
+    fn check(cases: &[(&str, String, &str)]) {
+        let bad: Vec<_> = cases.iter().filter(|(_, got, want)| got != want).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    const C: u32 = KEY_LEFTCTRL;
+    const S: u32 = KEY_LEFTSHIFT;
+    const A: u32 = KEY_LEFTALT;
+
+    #[test]
+    fn iso_and_jis_keys_report_the_unshifted_code() {
+        let f = |kitty_flags, key_action| KeyboardConfig { kitty_flags, key_action, ..Default::default() };
+        use KeyAction::*;
+        check(&[
+            ("de > all", chord("de", &[S], 86, f(8, Press)), "\x1b[60;2u"),
+            ("de > text", chord("de", &[S], 86, f(24, Press)), "\x1b[60;2;62u"),
+            ("de C->", chord("de", &[C, S], 86, f(1, Press)), "\x1b[60;6u"),
+            ("de < release", chord("de", &[], 86, f(3, Release)), "\x1b[60;1:3u"),
+            ("jp _ all", chord("jp", &[S], 89, f(8, Press)), "\x1b[92;2u"),
+            ("jp C-_", chord("jp", &[C, S], 89, f(1, Press)), "\x1f"),
+            ("jp C-_ alternates", chord("jp", &[C, S], 89, f(5, Press)), "\x1b[92:95;6u"),
+            ("jp | alt", chord("jp", &[S], 124, f(12, Press)), "\x1b[92:124;2u"),
+            ("jp yen release", chord("jp", &[], 124, f(3, Release)), "\x1b[92;1:3u"),
+            ("us a", chord("us", &[S], 30, f(12, Press)), "\x1b[97:65;2u"),
+            ("us enter", chord("us", &[], 28, f(1, Press)), "\r"),
+        ]);
+    }
+
+    #[test]
+    fn ctrl_alt_keeps_the_escape_prefix_without_a_control_code() {
+        let d = KeyboardConfig::default();
+        check(&[
+            ("C-M-%", chord("us", &[C, A, S], 6, d), "\x1b%"),
+            ("C-M-.", chord("us", &[C, A], 52, d), "\x1b."),
+            ("C-M-3", chord("us", &[C, A], 4, d), "\x1b\x1b"),
+            ("C-M-S-a", chord("us", &[C, A, S], 30, d), "\x1b\x01"),
+            ("C-M-RET", chord("us", &[C, A], 28, d), "\x1b\r"),
+            ("C-M-a", chord("us", &[C, A], 30, d), "\x1b\x01"),
+            ("C-.", chord("us", &[C], 52, d), "."),
+            ("M-a", chord("us", &[A], 30, d), "\x1ba"),
+            ("C-S-TAB", chord("us", &[C, S], 15, d), "\x1b[Z"),
+            ("AltGr-e", chord("de", &[KEY_RIGHTALT], 18, d), "€"),
+        ]);
+    }
+
+    #[test]
+    fn modify_other_keys_keeps_shifted_text() {
+        let cfg = KeyboardConfig { modify_other_keys: 2, ..Default::default() };
+        check(&[
+            ("capital", chord("us", &[S], 30, cfg), "A"),
+            ("colon", chord("us", &[S], 39, cfg), ":"),
+            ("space", chord("us", &[S], 57, cfg), "\x1b[27;2;32~"),
+        ]);
+    }
+
+    #[test]
+    fn modify_other_keys_level_one_matches_xterm() {
+        let m = KeyboardConfig { modify_other_keys: 1, ..Default::default() };
+        check(&[
+            ("C-SPC", chord("us", &[C], 57, m), "\0"),
+            ("C-.", chord("us", &[C], 52, m), "\x1b[27;5;46~"),
+            ("C-;", chord("us", &[C], 39, m), "\x1b[27;5;59~"),
+            ("C-1", chord("us", &[C], 2, m), "\x1b[27;5;49~"),
+            ("C-3", chord("us", &[C], 4, m), "\x1b"),
+            ("C-a", chord("us", &[C], 30, m), "\x01"),
+            ("C-[", chord("us", &[C], 26, m), "\x1b"),
+            ("C-S-a", chord("us", &[C, S], 30, m), "\x1b[27;6;65~"),
+            ("C-RET", chord("us", &[C], 28, m), "\x1b[27;5;13~"),
+            ("S-RET", chord("us", &[S], 28, m), "\x1b[27;2;13~"),
+            ("C-BS", chord("us", &[C], 14, m), "\x7f"),
+            ("ru C-a", chord("us,ru", &[C], 30, m), "\x01"),
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod binding_layout_tests {
+    use super::*;
+    use crate::config::{ParsedKeybinds, KeybindConfig};
+
+    #[test]
+    fn punctuation_bindings_follow_the_key_labels() {
+        let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let hit = |layout: &str, held: &[u32], code: u32, keys: &[String]| {
+            let map = xkb::Keymap::new_from_names(&context, "", "", layout, "", None, xkb::COMPILE_NO_FLAGS).unwrap();
+            let mut mods = ModifierState::new(map);
+            for k in held { mods.update_key(xkb::Keycode::new(k + 8), xkb::KeyDirection::Down); }
+            let (mods_shift, mods_ctrl, mods_alt) = mods.current();
+            let raw = RawKeyEvent {
+                keycode: code, keysym: mods.state.key_get_one_sym(xkb::Keycode::new(code + 8)).raw(),
+                xkb_state: 0, is_press: true, utf8: Default::default(), action: KeyAction::Press,
+                alternate: AlternateKeys::from_layout(&mods, code, mods_shift), keypad: None, num_lock: false,
+                mods_super: false, repeat_chord_changed: false, mods_shift, mods_ctrl, mods_alt, time_usec: 0,
+            };
+            raw.matches_binding(&ParsedKeybinds::parse(keys))
+        };
+        let (vim, base) = (KeybindConfig::vim_preset(), KeybindConfig::default_preset());
+        let c = &[KEY_LEFTCTRL][..];
+        let cs = &[KEY_LEFTCTRL, KEY_LEFTSHIFT][..];
+        let k = |s: &str| vec![s.to_string()];
+        let cases = [
+            ("us ctrl+=", hit("us", c, 13, &base.font_increase), true),
+            ("us ctrl+shift+=", hit("us", cs, 13, &base.font_increase), true),
+            ("us ctrl+shift+backslash", hit("us", cs, 43, &vim.split_down), true),
+            ("us ctrl+shift+[", hit("us", cs, 26, &k("ctrl+shift+[")), true),
+            ("jp Ctrl+Plus", hit("jp", cs, 39, &base.font_increase), true),
+            ("jp Ctrl+^ stays with the app", hit("jp", c, 13, &base.font_increase), false),
+            ("jp ctrl+minus", hit("jp", c, 12, &base.font_decrease), true),
+            ("jp ctrl+shift+minus", hit("jp", cs, 12, &base.font_decrease), true),
+            ("jp ctrl+shift+minus is not plus", hit("jp", cs, 12, &base.font_increase), false),
+            ("jp yen splits", hit("jp", cs, 124, &vim.split_down), true),
+            ("jp ro splits", hit("jp", cs, 89, &vim.split_down), true),
+            ("jp ] does not split", hit("jp", cs, 43, &vim.split_down), false),
+            ("jp [", hit("jp", c, 27, &k("ctrl+[")), true),
+            ("jp @ is not [", hit("jp", c, 26, &k("ctrl+[")), false),
+            ("jp ]", hit("jp", c, 43, &k("ctrl+]")), true),
+            ("de Ctrl+Plus", hit("de", c, 27, &base.font_increase), true),
+            ("de Ctrl+Minus", hit("de", c, 53, &base.font_decrease), true),
+            ("de position of ] kept", hit("de", c, 27, &k("ctrl+]")), true),
+            ("de position of backslash kept", hit("de", cs, 43, &vim.split_down), true),
+            ("gb backslash key", hit("gb", cs, 86, &vim.split_down), true),
+        ];
+        let bad: Vec<_> = cases.iter().filter(|(_, got, want)| got != want).map(|c| c.0).collect();
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 }

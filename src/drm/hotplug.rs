@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use log::{debug, info, warn};
 use std::os::unix::io::{AsFd, AsRawFd, RawFd};
+use std::time::{Duration, Instant};
 
 use drm::control::connector;
 
@@ -94,6 +95,18 @@ pub struct ConnectorSnapshot {
     pub interface: connector::Interface,
 }
 
+// A virtual display may still be switching consoles or resizing when KMS accepts a frame.
+// Present again once, even for an idle terminal, without delaying input.
+pub(crate) fn virtual_repaint_deadline(
+    requested: bool,
+    output: connector::Handle,
+    snapshot: &[ConnectorSnapshot],
+) -> Option<Instant> {
+    (requested && snapshot.iter().any(|s| {
+        s.handle == output && s.interface == connector::Interface::Virtual
+    })).then(|| Instant::now() + Duration::from_millis(200))
+}
+
 impl ConnectorSnapshot {
     pub fn has_edid(&self) -> bool { self.edid.is_some() }
     pub fn from_info(handle: connector::Handle, info: &connector::Info) -> Self {
@@ -121,12 +134,12 @@ impl ConnectorSnapshot {
 
 /// Take a snapshot of all connector states
 pub fn snapshot_connectors(device: &impl drm::control::Device) -> Result<Vec<ConnectorSnapshot>> {
-    Ok(probe(device, &[])?.0)
+    Ok(probe(device, &[], true)?.0)
 }
 
 // Preserve the last observation on read errors, but exclude those ports from
 // modesets until a fresh probe confirms their identity and modes.
-pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
+pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot], force: bool)
     -> Result<(Vec<ConnectorSnapshot>, Vec<connector::Handle>)>
 {
     let resources = device
@@ -134,7 +147,7 @@ pub fn probe(device: &impl drm::control::Device, previous: &[ConnectorSnapshot])
         .context("Failed to get DRM resources")?;
 
     Ok(collect_probe(resources.connectors(), previous, |handle| {
-        let info = device.get_connector(handle, true).ok()?;
+        let info = device.get_connector(handle, force).ok()?;
         if info.state() == connector::State::Unknown { return None; }
         let mut snapshot = ConnectorSnapshot::from_info(handle, &info);
         if snapshot.connected {
@@ -277,18 +290,36 @@ impl ConnectorChanges {
     }
 }
 
-#[test]
-fn incomplete_probe_preserves_connection_but_cannot_authorize_switch() {
-    let handle = std::num::NonZeroU32::new(1).unwrap().into();
-    let old = [ConnectorSnapshot {
-        handle,
+#[cfg(test)]
+fn test_output(interface: connector::Interface) -> ConnectorSnapshot {
+    ConnectorSnapshot {
+        handle: std::num::NonZeroU32::new(1).unwrap().into(),
         connected: true,
         mode_count: 0,
         modes: Vec::new(),
         edid: None,
         port: "DP-1".to_string(),
-        interface: connector::Interface::DisplayPort,
-    }];
+        interface,
+    }
+}
+
+#[test]
+fn repaint_only_on_the_selected_virtual_output_when_requested() {
+    let displays = [test_output(connector::Interface::Virtual)];
+    let output = displays[0].handle;
+    let other = std::num::NonZeroU32::new(2).unwrap().into();
+    assert!(virtual_repaint_deadline(true, output, &displays).is_some());
+    assert!(virtual_repaint_deadline(false, output, &displays).is_none());
+    assert!(virtual_repaint_deadline(true, other, &displays).is_none());
+    assert!(virtual_repaint_deadline(true, output, &[]).is_none());
+    let physical = [test_output(connector::Interface::DisplayPort)];
+    assert!(virtual_repaint_deadline(true, output, &physical).is_none());
+}
+
+#[test]
+fn incomplete_probe_preserves_connection_but_cannot_authorize_switch() {
+    let old = [test_output(connector::Interface::DisplayPort)];
+    let handle = old[0].handle;
     let (held, uncertain) = collect_probe(&[handle], &old, |_| None);
     assert_eq!(uncertain, [handle]);
     assert!(!detect_changes(&old, &held).has_changes());

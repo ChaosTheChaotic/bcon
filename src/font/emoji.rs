@@ -6,10 +6,11 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
 use std::path::Path;
+use std::rc::Rc;
 
 use log::{info, trace, warn};
+use memmap2::Mmap;
 
 /// Emoji_Presentation=Yes: characters that default to emoji (color)
 /// presentation. These get width=2 in the terminal grid without needing
@@ -563,43 +564,118 @@ struct ColrLayer {
     palette_index: u16,
 }
 
+/// Offset and image format of a strike entry in CBDT. The entry itself is
+/// checked when it is drawn, so indexing does not read every image.
+type BitmapEntry = (u32, u16);
+
 /// Loader for color emoji from CBDT/CBLC and COLR/CPAL tables
 pub struct EmojiLoader {
     /// Glyph ID -> bitmap map (CBDT)
-    glyphs: HashMap<u16, std::ops::Range<usize>>,
-    data: Vec<u8>,
-    /// cmap table (codepoint -> glyph ID)
-    cmap: HashMap<u32, u16>,
+    glyphs: HashMap<u16, BitmapEntry>,
+    /// Color fonts take about 10 MB. Only pages of drawn glyphs are read.
+    data: Rc<Mmap>,
+    /// Look up Unicode mappings in place, without expanding ranges into a map.
+    cmap: std::ops::Range<usize>,
+    bitmap_tables: Option<(usize, usize)>,
     /// Font size (for strike index selection)
     target_size: u32,
     face_index: u32,
     /// The v1 paint graph stays in the font until an atlas miss.
     has_colrv1: bool,
     /// COLR layer map (base_glyph_id -> layer list)
-    colr_layers: HashMap<u16, Vec<ColrLayer>>,
+    colr_layers: HashMap<u16, std::ops::Range<usize>>,
     /// CPAL color palette (RGBA)
     cpal_colors: Vec<(u8, u8, u8, u8)>,
     /// fontdue Font (for COLR rasterization)
     fontdue_font: Option<fontdue::Font>,
 }
 
+/// Rasterize at twice the logical size.
+const EMOJI_RENDER_SCALE: u32 = 2;
+
+/// Where the em box of a vector glyph lies in its square slot.
+struct EmSlot {
+    side: u32,
+    /// Font size in pixels per em
+    size: f32,
+    /// Glyph origin
+    x: i32,
+    baseline: i32,
+}
+
+impl EmSlot {
+    /// Move an image from its offset to the glyph origin into the slot. Only
+    /// ink outside the em box enlarges the square, which then scales down.
+    fn place(&self, glyph: EmojiGlyph, left: i32, top: i32) -> Option<EmojiGlyph> {
+        let row_bytes = glyph.width as usize * 4;
+        if row_bytes == 0 { return None; }
+        let mut ink: Option<(std::ops::Range<u32>, std::ops::Range<u32>)> = None;
+        for (y, row) in (0..).zip(glyph.data.chunks_exact(row_bytes)) {
+            let visible = |p: &[u8]| p[3] != 0;
+            let Some(first) = row.chunks_exact(4).position(visible) else { continue };
+            let (first, last) = (first as u32, row.chunks_exact(4).rposition(visible)? as u32);
+            let (cols, rows) = ink.get_or_insert((first..last + 1, y..y + 1));
+            *cols = cols.start.min(first)..cols.end.max(last + 1);
+            rows.end = y + 1;
+        }
+        let (cols, rows) = ink?;
+        let x = self.x.checked_add(left)?.checked_add_unsigned(cols.start)?;
+        let y = self.baseline.checked_add(top)?.checked_add_unsigned(rows.start)?;
+        let side = i32::try_from(self.side).ok()?;
+        let outside = |at: i32, len: usize| {
+            Some(at.checked_neg()?.max(at.checked_add(len as i32)?.checked_sub(side)?))
+        };
+        let margin = outside(x, cols.len())?.max(outside(y, rows.len())?).max(0);
+        if margin > 4096 { return None; }
+        let (x, y) = ((x + margin) as usize, (y + margin) as usize);
+        let side = (side + 2 * margin) as usize;
+        let mut data = vec![0; side * side * 4];
+        let source = cols.start as usize * 4..cols.end as usize * 4;
+        for (row, target) in rows.zip(data.chunks_exact_mut(side * 4).skip(y)) {
+            let pixels = &glyph.data[row as usize * row_bytes..][source.clone()];
+            target[x * 4..][..pixels.len()].copy_from_slice(pixels);
+        }
+        Some(EmojiGlyph { width: side as u32, height: side as u32, data })
+    }
+}
+
+fn font_data(mut file: &File, path: &Path) -> std::io::Result<Mmap> {
+    use std::io::{Error, ErrorKind, Read};
+
+    let meta = file.metadata()?;
+    if !meta.is_file() { return Err(Error::new(ErrorKind::InvalidData, "expected a font file")); }
+    if super::can_map(file, path) {
+        // SAFETY: nobody can truncate or modify the mapped inode.
+        return unsafe { Mmap::map(file) };
+    }
+
+    let len = usize::try_from(meta.len())
+        .map_err(|_| Error::new(ErrorKind::InvalidData, "font too large"))?;
+    let mut data = memmap2::MmapMut::map_anon(len)?;
+    file.read_exact(&mut data)?;
+    data.make_read_only()
+}
+
 impl EmojiLoader {
     /// Load emoji from font file
     pub fn load<P: AsRef<Path>>(path: P, face_index: u32, target_size: u32) -> Option<Self> {
         info!("EmojiLoader: loading from {:?}", path.as_ref());
-        let mut file = match File::open(path.as_ref()) {
+        use std::os::unix::fs::OpenOptionsExt;
+        let file = match File::options().read(true).custom_flags(libc::O_NONBLOCK).open(path.as_ref()) {
             Ok(f) => f,
             Err(e) => {
                 warn!("EmojiLoader: cannot open file: {}", e);
                 return None;
             }
         };
-        let mut data = Vec::new();
-        if let Err(e) = file.read_to_end(&mut data) {
-            warn!("EmojiLoader: failed to read file: {}", e);
-            return None;
-        }
-        info!("EmojiLoader: {} bytes read", data.len());
+        let data = match font_data(&file, path.as_ref()) {
+            Ok(data) => data,
+            Err(e) => {
+                warn!("EmojiLoader: failed to map file: {}", e);
+                return None;
+            }
+        };
+        info!("EmojiLoader: {} bytes mapped", data.len());
 
         // Parse OpenType header
         if data.len() < 12 {
@@ -637,13 +713,15 @@ impl EmojiLoader {
         Self::parse_font_at_offset(data, 0, 0, target_size)
     }
 
-    fn parse_font_at_offset(bytes: Vec<u8>, font_offset: usize, face_index: u32, target_size: u32) -> Option<Self> {
-        let data = bytes.as_slice();
+    fn parse_font_at_offset(bytes: Mmap, font_offset: usize, face_index: u32, target_size: u32) -> Option<Self> {
+        let bytes = Rc::new(bytes);
+        let data = &bytes[..];
         let mut loader = Self {
             glyphs: HashMap::new(),
-            data: Vec::new(),
+            data: Rc::clone(&bytes),
             face_index,
-            cmap: HashMap::new(),
+            cmap: 0..0,
+            bitmap_tables: None,
             target_size,
             has_colrv1: false,
             colr_layers: HashMap::new(),
@@ -681,7 +759,11 @@ impl EmojiLoader {
             trace!("EmojiLoader: table '{}' at offset {}", tag_str, offset);
 
             match tag {
-                b"cmap" => cmap_offset = offset,
+                b"cmap" => {
+                    cmap_offset = offset;
+                    let len = read_u32(data, entry_offset + 12) as usize;
+                    loader.cmap = offset..offset.checked_add(len)?;
+                }
                 b"CBLC" => cblc_offset = offset,
                 b"CBDT" => cbdt_offset = offset,
                 b"COLR" => colr_offset = offset,
@@ -703,16 +785,9 @@ impl EmojiLoader {
             svg_offset
         );
 
-        // Parse cmap
-        if cmap_offset > 0 {
-            loader.parse_cmap(data, cmap_offset);
-            info!("EmojiLoader: cmap parsed, {} entries", loader.cmap.len());
-        } else {
-            warn!("EmojiLoader: cmap table not found");
-        }
-
         // Parse CBLC/CBDT (bitmap format)
         if cblc_offset > 0 && cbdt_offset > 0 {
+            loader.bitmap_tables = Some((cblc_offset, cbdt_offset));
             loader.parse_cblc_cbdt(data, cblc_offset, cbdt_offset);
             info!("EmojiLoader: CBDT parsed, {} glyphs", loader.glyphs.len());
         }
@@ -755,72 +830,12 @@ impl EmojiLoader {
         }
 
         info!(
-            "EmojiLoader: {} bitmaps indexed, {} cmap entries",
+            "EmojiLoader: {} bitmaps indexed, {} cmap bytes",
             loader.glyphs.len(),
             loader.cmap.len()
         );
 
-        loader.data = bytes;
         Some(loader)
-    }
-
-    /// Parse cmap table
-    fn parse_cmap(&mut self, data: &[u8], offset: usize) {
-        if offset + 4 > data.len() {
-            return;
-        }
-
-        let num_tables = read_u16(data, offset + 2) as usize;
-
-        // Look for Format 12 (Unicode full) or Format 4 (BMP)
-        for i in 0..num_tables {
-            let record_offset = offset + 4 + i * 8;
-            if record_offset + 8 > data.len() {
-                break;
-            }
-
-            let platform_id = read_u16(data, record_offset);
-            let encoding_id = read_u16(data, record_offset + 2);
-            let subtable_offset = offset + read_u32(data, record_offset + 4) as usize;
-
-            // Unicode platform
-            if platform_id == 0 || (platform_id == 3 && encoding_id == 10) {
-                if subtable_offset + 2 > data.len() {
-                    continue;
-                }
-                let format = read_u16(data, subtable_offset);
-
-                if format == 12 {
-                    self.parse_cmap_format12(data, subtable_offset);
-                    return;
-                }
-            }
-        }
-    }
-
-    /// Parse cmap Format 12
-    fn parse_cmap_format12(&mut self, data: &[u8], offset: usize) {
-        if offset + 16 > data.len() {
-            return;
-        }
-
-        let num_groups = read_u32(data, offset + 12) as usize;
-
-        for i in 0..num_groups {
-            let group_offset = offset + 16 + i * 12;
-            if group_offset + 12 > data.len() {
-                break;
-            }
-
-            let start_char = read_u32(data, group_offset);
-            let end_char = read_u32(data, group_offset + 4);
-            let start_glyph = read_u32(data, group_offset + 8);
-
-            for (j, cp) in (start_char..=end_char.min(0x10ffff)).enumerate() {
-                let glyph_id = u16::try_from(u64::from(start_glyph) + j as u64).unwrap_or(0);
-                self.cmap.insert(cp, glyph_id);
-            }
-        }
     }
 
     /// Parse CBLC/CBDT tables
@@ -894,6 +909,7 @@ impl EmojiLoader {
             index_subtable_array_offset, index_subtable_array_offset_rel, num_index_subtables
         );
 
+        let mut previous_end = None;
         for i in 0..num_index_subtables {
             let subtable_offset = index_subtable_array_offset + i * 8;
             if subtable_offset + 8 > data.len() {
@@ -906,6 +922,9 @@ impl EmojiLoader {
 
             let first_glyph = read_u16(data, subtable_offset);
             let last_glyph = read_u16(data, subtable_offset + 2);
+            // CBLC ranges are sorted and non-overlapping within a strike.
+            if last_glyph < first_glyph || previous_end.is_some_and(|end| first_glyph <= end) { continue; }
+            previous_end = Some(last_glyph);
             let additional_offset = read_u32(data, subtable_offset + 4) as usize;
 
             let header_offset = index_subtable_array_offset + additional_offset;
@@ -954,75 +973,41 @@ impl EmojiLoader {
     ) {
         let num_glyphs = (usize::from(last_glyph) + 1).saturating_sub(usize::from(first_glyph));
         let mut parsed_count = 0usize;
+        // Only the PNG formats are supported.
+        if !matches!(image_format, 17..=19) { return; }
 
-        match index_format {
-            1 => {
-                // Format 1: variable size images (4-byte offsets)
-                for i in 0..num_glyphs {
-                    let offset_entry = header_offset + 8 + i * 4;
-                    if offset_entry + 4 > data.len() {
-                        break;
-                    }
-
-                    let rel_offset = read_u32(data, offset_entry) as usize;
-                    let sbit_offset = image_data_offset + rel_offset;
-                    let glyph_id = first_glyph + i as u16;
-
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
-                        parsed_count += 1;
-                    }
-                }
-                trace!(
-                    "IndexSubtable format 1: parsed {}/{} glyphs",
-                    parsed_count,
-                    num_glyphs
-                );
+        let Some(base) = header_offset.checked_add(8) else { return };
+        let offset = |i: usize| -> Option<usize> {
+            match index_format {
+                1 => Some(u32::from_be_bytes(data.get(base..)?.get(i*4..i*4+4)?.try_into().ok()?) as usize),
+                2 => i.checked_mul(u32::from_be_bytes(data.get(base..)?.get(..4)?.try_into().ok()?) as usize),
+                3 => Some(u16::from_be_bytes(data.get(base..)?.get(i*2..i*2+2)?.try_into().ok()?) as usize),
+                _ => None,
             }
-            2 => {
-                // Format 2: fixed size images
-                let image_size = read_u32(data, header_offset + 8) as usize;
-                let num_glyphs = (usize::from(last_glyph) + 1).saturating_sub(usize::from(first_glyph));
-
-                for i in 0..num_glyphs {
-                    let sbit_offset = image_data_offset + i * image_size;
-                    let glyph_id = first_glyph + i as u16;
-
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
-                    }
-                }
-            }
-            3 => {
-                // Format 3: variable size images (16-bit offsets)
-                let num_glyphs = (usize::from(last_glyph) + 1).saturating_sub(usize::from(first_glyph));
-                for i in 0..num_glyphs {
-                    let offset_entry = header_offset + 8 + i * 2;
-                    if offset_entry + 2 > data.len() {
-                        break;
-                    }
-
-                    let sbit_offset = image_data_offset + read_u16(data, offset_entry) as usize;
-                    let glyph_id = first_glyph + i as u16;
-
-                    if let Some(glyph) = self.parse_glyph(data, sbit_offset, image_format) {
-                        self.glyphs.insert(glyph_id, glyph);
-                    }
-                }
-            }
-            _ => {
-                trace!("CBLC: unsupported index format {}", index_format);
+        };
+        for i in 0..num_glyphs {
+            let (Some(start), Some(end)) = (offset(i), offset(i+1)) else { break };
+            // Equal adjacent offsets denote an absent glyph.
+            if start >= end || end > data.len().saturating_sub(image_data_offset) { continue; }
+            if let Ok(at) = u32::try_from(image_data_offset + start) {
+                self.glyphs.insert(first_glyph + i as u16, (at, image_format));
+                parsed_count += 1;
             }
         }
+        trace!("CBLC format {index_format}: parsed {parsed_count}/{num_glyphs} glyphs");
     }
 
-    fn parse_glyph(&self, data: &[u8], offset: usize, format: u16) -> Option<std::ops::Range<usize>> {
+    /// The PNG of a glyph if its entry is complete.
+    fn png(&self, glyph_id: u16) -> Option<&[u8]> {
+        let data = &self.data[..];
+        let &(offset, format) = self.glyphs.get(&glyph_id)?;
+        let offset = offset as usize;
         let metrics = match format { 17 => 5, 18 => 8, 19 => 0, _ => return None };
         let length = offset.checked_add(metrics)?;
         let start = length.checked_add(4)?;
         let size = u32::from_be_bytes(data.get(length..start)?.try_into().ok()?) as usize;
         let end = start.checked_add(size)?;
-        (data.get(start..end)?.starts_with(b"\x89PNG\r\n\x1a\n")).then_some(start..end)
+        data.get(start..end).filter(|png| png.starts_with(b"\x89PNG\r\n\x1a\n"))
     }
 
     fn decode_png_auto_size(png_data: &[u8]) -> Option<EmojiGlyph> {
@@ -1107,8 +1092,8 @@ impl EmojiLoader {
 
         let version = read_u16(data, offset);
         let num_base_glyphs = read_u16(data, offset + 2) as usize;
-        let base_glyph_offset = offset + read_u32(data, offset + 4) as usize;
-        let layer_records_offset = offset + read_u32(data, offset + 8) as usize;
+        let Some(base_glyph_offset) = offset.checked_add(read_u32(data, offset + 4) as usize) else { return };
+        let Some(layer_records_offset) = offset.checked_add(read_u32(data, offset + 8) as usize) else { return };
         let num_layer_records = read_u16(data, offset + 12) as usize;
 
         info!(
@@ -1116,6 +1101,7 @@ impl EmojiLoader {
             version, num_base_glyphs, num_layer_records
         );
 
+        if num_base_glyphs > data.len().saturating_sub(base_glyph_offset) / 6 { return; }
         // BaseGlyphRecord: glyph_id (u16), first_layer_idx (u16), num_layers (u16)
         for i in 0..num_base_glyphs {
             let record_offset = base_glyph_offset + i * 6;
@@ -1127,27 +1113,10 @@ impl EmojiLoader {
             let first_layer_idx = read_u16(data, record_offset + 2) as usize;
             let num_layers = read_u16(data, record_offset + 4) as usize;
 
-            let mut layers = Vec::with_capacity(num_layers);
-
-            // LayerRecord: glyph_id (u16), palette_index (u16)
-            for j in 0..num_layers {
-                let layer_offset = layer_records_offset + (first_layer_idx + j) * 4;
-                if layer_offset + 4 > data.len() {
-                    break;
-                }
-
-                let layer_glyph_id = read_u16(data, layer_offset);
-                let palette_index = read_u16(data, layer_offset + 2);
-
-                layers.push(ColrLayer {
-                    glyph_id: layer_glyph_id,
-                    palette_index,
-                });
-            }
-
-            if !layers.is_empty() {
-                self.colr_layers.insert(glyph_id, layers);
-            }
+            if num_layers == 0 || first_layer_idx + num_layers > num_layer_records { continue; }
+            let Some(start) = layer_records_offset.checked_add(first_layer_idx * 4) else { continue };
+            let Some(end) = start.checked_add(num_layers * 4) else { continue };
+            if end <= data.len() { self.colr_layers.insert(glyph_id, start..end); }
         }
 
         trace!(
@@ -1157,19 +1126,16 @@ impl EmojiLoader {
     }
 
     /// Rasterize COLR glyph (composite multiple layers)
-    fn render_colr_glyph(&self, glyph_id: u16, size: f32) -> Option<EmojiGlyph> {
-        let layers = self.colr_layers.get(&glyph_id)?;
+    fn render_colr_glyph(&self, glyph_id: u16, side: u32) -> Option<EmojiGlyph> {
+        let range = self.colr_layers.get(&glyph_id)?.clone();
         let font = self.fontdue_font.as_ref()?;
+        let layers = self.data.get(range)?.chunks_exact(4).map(|record| ColrLayer {
+            glyph_id: read_u16(record, 0),
+            palette_index: read_u16(record, 2),
+        });
 
-        if layers.is_empty() {
-            return None;
-        }
-
-        // Determine size from the first layer
-        let first_metrics = font.metrics_indexed(layers[0].glyph_id as u16, size);
-        if first_metrics.width == 0 || first_metrics.height == 0 {
-            return None;
-        }
+        let slot = self.em_slot(glyph_id, side)?;
+        let size = slot.size;
 
         // Calculate bounding box for all layers
         let mut min_x = i32::MAX;
@@ -1177,12 +1143,15 @@ impl EmojiLoader {
         let mut max_x = i32::MIN;
         let mut max_y = i32::MIN;
 
-        for layer in layers {
-            let metrics = font.metrics_indexed(layer.glyph_id as u16, size);
+        for layer in layers.clone() {
+            if layer.glyph_id >= font.glyph_count() { return None; }
+            let metrics = font.metrics_indexed(layer.glyph_id, size);
+            if metrics.width == 0 || metrics.height == 0 { continue; }
+            if metrics.width > 4096 || metrics.height > 4096 { return None; }
             let left = metrics.xmin;
-            let top = -(metrics.ymin + metrics.height as i32);
-            let right = left + metrics.width as i32;
-            let bottom = top + metrics.height as i32;
+            let bottom = metrics.ymin.checked_neg()?;
+            let top = bottom.checked_sub(metrics.height as i32)?;
+            let right = left.checked_add(metrics.width as i32)?;
 
             min_x = min_x.min(left);
             min_y = min_y.min(top);
@@ -1190,8 +1159,9 @@ impl EmojiLoader {
             max_y = max_y.max(bottom);
         }
 
-        let width = (max_x - min_x).max(1) as u32;
-        let height = (max_y - min_y).max(1) as u32;
+        let width = u32::try_from(max_x.checked_sub(min_x)?).ok()?;
+        let height = u32::try_from(max_y.checked_sub(min_y)?).ok()?;
+        if width > 4096 || height > 4096 { return None; }
 
         // Initialize RGBA buffer (transparent)
         let mut rgba = vec![0u8; (width * height * 4) as usize];
@@ -1199,7 +1169,8 @@ impl EmojiLoader {
         // Draw each layer from bottom to top
         for layer in layers {
             // rasterize_indexed returns (Metrics, Vec<u8>)
-            let (metrics, coverage) = font.rasterize_indexed(layer.glyph_id as u16, size);
+            let (metrics, coverage) = font.rasterize_indexed(layer.glyph_id, size);
+            if metrics.width == 0 || metrics.height == 0 { continue; }
 
             // Get color from palette
             let (r, g, b, a) = if (layer.palette_index as usize) < self.cpal_colors.len() {
@@ -1258,15 +1229,27 @@ impl EmojiLoader {
             }
         }
 
-        Some(EmojiGlyph {
-            width,
-            height,
-            data: rgba,
+        slot.place(EmojiGlyph { width, height, data: rgba }, min_x, min_y)
+    }
+
+    /// Fit the em box of a vector glyph into a square of `side` pixels, like
+    /// the bitmap strikes, whose images cover the em box.
+    fn em_slot(&self, glyph_id: u16, side: u32) -> Option<EmSlot> {
+        let face = rustybuzz::ttf_parser::Face::parse(&self.data, self.face_index).ok()?;
+        let advance = f32::from(face.glyph_hor_advance(rustybuzz::ttf_parser::GlyphId(glyph_id))?);
+        let (ascender, descender) = (f32::from(face.ascender()), f32::from(face.descender()));
+        let scale = side as f32 / advance.max(ascender - descender);
+        if !scale.is_finite() || scale <= 0. { return None; }
+        Some(EmSlot {
+            side,
+            size: f32::from(face.units_per_em()) * scale,
+            x: ((side as f32 - advance * scale) / 2.).round() as i32,
+            baseline: ((side as f32 + (ascender + descender) * scale) / 2.).round() as i32,
         })
     }
 
     fn bitmap(&self, glyph_id: u16) -> Option<EmojiGlyph> {
-        Self::decode_png_auto_size(&self.data[self.glyphs.get(&glyph_id)?.clone()])
+        Self::decode_png_auto_size(self.png(glyph_id)?)
     }
 
     fn has_v1_paint(&self, id: u16) -> bool {
@@ -1278,22 +1261,23 @@ impl EmojiLoader {
     }
 
     // Share the original bytes with rustybuzz and render only on atlas misses.
-    fn render_colrv1(&self, id: u16, size: f32) -> Option<EmojiGlyph> {
+    fn render_colrv1(&self, id: u16, side: u32) -> Option<EmojiGlyph> {
+        let slot = self.em_slot(id, side)?;
         let face = sigilbuzz::Face::parse_bytes(&self.data, self.face_index).ok()?;
-        let pix = sigilbuzz_render::Rasterizer::new()
-            .rasterize_colrv1_glyph(&face, id, 0, size, &[])
+        let (pix, at) = sigilbuzz_render::Rasterizer::new()
+            .rasterize_colrv1_glyph_placed(&face, id, 0, slot.size, &[])
             .ok()?;
-        Some(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data })
+        slot.place(EmojiGlyph { width: pix.width, height: pix.height, data: pix.data }, at.left, at.top)
     }
 
-    /// Dynamically render and get COLR glyph
-    pub fn get_colr_glyph(&self, glyph_id: u16, size: f32) -> Option<EmojiGlyph> {
+    /// Dynamically render a COLR glyph for a square of `side` pixels
+    pub fn get_colr_glyph(&self, glyph_id: u16, side: u32) -> Option<EmojiGlyph> {
         if self.has_colrv1 {
-            if let Some(glyph) = self.render_colrv1(glyph_id, size) {
+            if let Some(glyph) = self.render_colrv1(glyph_id, side) {
                 return Some(glyph);
             }
         }
-        self.render_colr_glyph(glyph_id, size)
+        self.render_colr_glyph(glyph_id, side)
     }
 
     /// Shape grapheme and get glyph ID (flag/ZWJ support)
@@ -1317,7 +1301,7 @@ impl EmojiLoader {
         // When ligature is applied, it becomes one glyph
         if infos.len() == 1 {
             let glyph_id = infos[0].glyph_id as u16;
-            let in_cbdt = self.glyphs.contains_key(&glyph_id);
+            let in_cbdt = self.png(glyph_id).is_some();
             let in_colr = self.colr_layers.contains_key(&glyph_id) || self.has_v1_paint(glyph_id);
             trace!(
                 "  glyph_id={}, in_cbdt={}, in_colr={}",
@@ -1340,7 +1324,9 @@ impl EmojiLoader {
 
     /// Get glyph ID from codepoint
     pub fn codepoint_to_glyph_id(&self, codepoint: u32) -> Option<u16> {
-        self.cmap.get(&codepoint).copied()
+        let cmap = rustybuzz::ttf_parser::cmap::Table::parse(self.data.get(self.cmap.clone())?)?;
+        cmap.subtables.into_iter().filter(|table| table.is_unicode())
+            .find_map(|table| table.glyph_index(codepoint).map(|id| id.0))
     }
 }
 
@@ -1387,9 +1373,9 @@ pub struct EmojiAtlas {
     /// OpenGL texture
     texture: Option<glow::Texture>,
     texture_rows: u32,
-    /// Codepoint -> glyph info map
-    glyphs: HashMap<u16, EmojiGlyphInfo>,
-    sequences: HashMap<smol_str::SmolStr, Option<u16>>,
+    /// Glyph IDs are local to one face. Loader indices stay stable across resizes.
+    glyphs: HashMap<(usize, u16), EmojiGlyphInfo>,
+    sequences: HashMap<smol_str::SmolStr, Option<(usize, u16)>>,
     full: bool,
     damage: super::AtlasDamage,
     /// Texture width
@@ -1404,9 +1390,11 @@ pub struct EmojiAtlas {
     cursor_y: u32,
     /// Shelf packing: max height of current row
     row_height: u32,
-    /// Emoji loader
-    loader: Option<EmojiLoader>,
+    /// Faces are opened in order, only as needed.
+    loaders: Vec<EmojiLoader>,
     candidates: Vec<(String, u32)>,
+    next_candidate: usize,
+    searched_system: bool,
     /// GPU re-upload flag
     dirty: bool,
 }
@@ -1432,7 +1420,8 @@ impl EmojiAtlas {
         for path in emoji_font_paths {
             if !path.is_empty() && Path::new(path).is_file() {
                 let index = emoji_font.filter(|(name, _)| *name == path).map_or(0, |(_, index)| index);
-                candidates.push((path.to_owned(), index));
+                let key = (path.to_owned(), index);
+                if !candidates.contains(&key) { candidates.push(key); }
             }
         }
 
@@ -1449,67 +1438,102 @@ impl EmojiAtlas {
             cursor_x: 0,
             cursor_y: 0,
             row_height: 0,
-            loader: None,
+            loaders: Vec::new(),
             candidates,
+            next_candidate: 0,
+            searched_system: false,
             dirty: false,
         }
     }
 
-    // Drain all candidates on first use, including after a failed load.
-    fn load_if_needed(&mut self, cell_height: u32) {
-        if self.candidates.is_empty() { return; }
-        self.loader = self.candidates.drain(..)
-            .find_map(|(path, index)| EmojiLoader::load(&path, index, cell_height));
-        if self.loader.is_none() {
-            warn!("EmojiAtlas: no usable emoji font found");
+    fn face(&mut self, index: usize, height: u32) -> Option<&EmojiLoader> {
+        while index >= self.loaders.len() {
+            // Defer extra fontconfig queries until the configured and standard
+            // paths have all missed. Retain attempted paths, including failures.
+            if self.next_candidate == self.candidates.len() && !self.searched_system {
+                self.searched_system = true;
+                if let Ok(finder) = super::fontconfig::FontFinder::new() {
+                    for font in finder.emoji_fonts() {
+                        let key = (font.path.to_string_lossy().into_owned(), font.index);
+                        if !self.candidates.contains(&key) { self.candidates.push(key); }
+                    }
+                }
+            }
+            let (path, face) = self.candidates.get(self.next_candidate)?;
+            self.next_candidate += 1;
+            if let Some(loader) = EmojiLoader::load(path, *face, height) {
+                self.loaders.push(loader);
+            }
         }
+        self.loaders.get(index)
     }
 
-    /// Get emoji glyph info for a character (rasterize and add to atlas if not present)
-    pub fn ensure_glyph(&mut self, c: char, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        self.load_if_needed(cell_height);
-        let id = self.loader.as_ref()?.codepoint_to_glyph_id(c as u32)?;
-        self.ensure_id(id, cell_height)
+    fn lookup(
+        &mut self,
+        height: u32,
+        find: impl Fn(&EmojiLoader) -> Option<u16>,
+    ) -> Option<((usize, u16), EmojiGlyphInfo)> {
+        for face in 0.. {
+            let loader = self.face(face, height)?;
+            let Some(id) = find(loader).filter(|&id| id != 0) else { continue };
+            let key = (face, id);
+            if let Some(info) = self.ensure_id(key, height) { return Some((key, info)); }
+            // A full atlas is transient. Do not switch fonts or cache a miss.
+            if self.full { return None; }
+        }
+        None
     }
 
-    pub fn ensure_grapheme(&mut self, _gl: &glow::Context, grapheme: &str, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        let mut chars = grapheme.chars();
+    pub fn ensure_glyph(&mut self, c: char, height: u32) -> Option<EmojiGlyphInfo> {
+        self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32)).map(|(_, info)| info)
+    }
+
+    pub fn ensure_grapheme(&mut self, text: &str, height: u32) -> Option<EmojiGlyphInfo> {
+        let mut chars = text.chars();
         let first = chars.next()?;
-        if chars.next().is_none() { return self.ensure_glyph(first, cell_height); }
-        self.load_if_needed(cell_height);
-        let id = if let Some(id) = self.sequences.get(grapheme) {
-            *id
-        } else {
-            let loader = self.loader.as_ref()?;
-            let id = loader.shape_grapheme(grapheme).or_else(|| {
-                grapheme.chars().filter(|c| is_emoji(*c)).find_map(|c| loader.codepoint_to_glyph_id(c as u32))
-            });
+        if chars.next().is_none() { return self.ensure_glyph(first, height); }
+        if let Some(&key) = self.sequences.get(text) {
+            return self.ensure_id(key?, height);
+        }
+
+        // Prefer a complete sequence in any face over its first component.
+        let mut result = self.lookup(height, |loader| loader.shape_grapheme(text));
+        if result.is_none() && !self.full {
+            for c in text.chars().filter(|&c| is_emoji(c)) {
+                result = self.lookup(height, |loader| loader.codepoint_to_glyph_id(c as u32));
+                if result.is_some() || self.full { break; }
+            }
+        }
+        if !self.full {
             if self.sequences.len() >= 4096 { self.sequences.clear(); }
-            self.sequences.insert(grapheme.into(), id);
-            id
-        }?;
-        self.ensure_id(id, cell_height)
+            self.sequences.insert(text.into(), result.map(|(key, _)| key));
+        }
+        result.map(|(_, info)| info)
     }
 
-    fn ensure_id(&mut self, id: u16, cell_height: u32) -> Option<EmojiGlyphInfo> {
-        if let Some(info) = self.glyphs.get(&id) { return Some(*info); }
+    fn ensure_id(&mut self, key: (usize, u16), cell_height: u32) -> Option<EmojiGlyphInfo> {
+        if let Some(info) = self.glyphs.get(&key) { return Some(*info); }
         if self.full { return None; }
-        let loader = self.loader.as_ref()?;
-        let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height as f32 * 2.0))?;
-        self.add_glyph(id, glyph, cell_height)
+        let (face, id) = key;
+        let loader = self.loaders.get(face)?;
+        let glyph = loader.bitmap(id).or_else(|| loader.get_colr_glyph(id, cell_height.checked_mul(EMOJI_RENDER_SCALE)?))?;
+        self.store(key, glyph, cell_height)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn add_glyph(&mut self, id: u16, glyph: EmojiGlyph, height: u32) -> Option<EmojiGlyphInfo> {
+        self.store((0, id), glyph, height)
     }
 
     /// Add glyph to atlas (high-quality pre-scaling + 2x supersampling)
-    pub(crate) fn add_glyph(
+    fn store(
         &mut self,
-        id: u16,
+        id: (usize, u16),
         glyph: EmojiGlyph,
         cell_height: u32,
     ) -> Option<EmojiGlyphInfo> {
         use image::{ImageBuffer, Rgba};
 
-        // 2x supersampling: rasterize at 2x logical size
-        const EMOJI_RENDER_SCALE: u32 = 2;
         let side = cell_height.checked_mul(EMOJI_RENDER_SCALE)?;
         if side == 0 || side > self.width.min(self.height)
             || glyph.width == 0 || glyph.height == 0 {
@@ -1543,12 +1567,11 @@ impl EmojiAtlas {
             ImageBuffer::from_raw(glyph.width, glyph.height, glyph.data)?;
 
         // High-quality resize (Lanczos3 - sharp and high quality)
-        let resized = image::imageops::resize(
-            &src_img,
-            render_w,
-            render_h,
-            image::imageops::FilterType::Lanczos3,
-        );
+        let resized = if src_img.dimensions() == (render_w, render_h) {
+            src_img
+        } else {
+            image::imageops::resize(&src_img, render_w, render_h, image::imageops::FilterType::Lanczos3)
+        };
 
         // Store only populated shelves plus one zero row for linear sampling.
         let end = (y + h + 1).min(self.height);
@@ -1557,14 +1580,17 @@ impl EmojiAtlas {
             self.data.resize(required, 0);
         }
         let mut scaled_data = resized.into_raw();
-        // The emoji shader expects straight RGBA, so undo premultiplication after filtering.
+        // Filtering must weight color by alpha. Store linear premultiplied
+        // color, sRGB encoded, so the SRGB8 texture decodes it exactly.
         for pixel in scaled_data.chunks_exact_mut(4) {
-            let a = u16::from(pixel[3]);
-            if a == 0 {
+            let a = f32::from(pixel[3]) / 255.0;
+            if a == 0.0 {
                 pixel[..3].fill(0);
-            } else if a != 255 {
+            } else if a != 1.0 {
                 for channel in &mut pixel[..3] {
-                    *channel = ((u16::from(*channel) * 255 + a / 2) / a).min(255) as u8;
+                    let straight = (f32::from(*channel) / 255.0 / a).min(1.0);
+                    let linear = crate::srgb_to_linear(straight) * a;
+                    *channel = (crate::linear_to_srgb(linear) * 255.0).round() as u8;
                 }
             }
         }
@@ -1574,7 +1600,8 @@ impl EmojiAtlas {
             let dst = ((top as usize + row) * self.width as usize + left as usize) * 4;
             self.data[dst..dst + pixels.len()].copy_from_slice(pixels);
         }
-        self.damage.add(x..x + w, y..end);
+        // Upload the zero gutter too. Unwritten GL storage may contain old pixels.
+        self.damage.add(x.saturating_sub(1)..(x + w + 1).min(self.width), y.saturating_sub(1)..end);
 
         // Register glyph info (width/height is logical size = drawing size)
         let info = EmojiGlyphInfo {
@@ -1589,8 +1616,9 @@ impl EmojiAtlas {
         self.glyphs.insert(id, info);
 
         // Advance cursor
-        self.cursor_x += w;
-        self.row_height = self.row_height.max(h);
+        // Leave transparent texels between neighboring linear-filtered slots.
+        self.cursor_x += w + 2;
+        self.row_height = self.row_height.max(h + 2);
         self.dirty = true;
 
         Some(info)
@@ -1598,13 +1626,7 @@ impl EmojiAtlas {
 
     /// Whether emoji is available
     pub fn is_available(&self) -> bool {
-        self.loader.is_some() || !self.candidates.is_empty()
-    }
-
-    /// Get emoji glyph info
-    #[allow(dead_code)]
-    pub fn get_glyph(&self, c: char) -> Option<&EmojiGlyphInfo> {
-        self.glyphs.get(&self.loader.as_ref()?.codepoint_to_glyph_id(c as u32)?)
+        !self.loaders.is_empty() || self.next_candidate < self.candidates.len()
     }
 
     /// Upload texture to GPU
@@ -1708,7 +1730,18 @@ impl EmojiAtlas {
     }
 
     /// Clear cache on font size change
-    pub fn resize(&mut self, _new_cell_height: u32) {
+    pub fn resize(&mut self, new_cell_height: u32) {
+        self.sequences.clear();
+        for loader in &mut self.loaders {
+            if new_cell_height != 0 && new_cell_height != loader.target_size {
+                loader.target_size = new_cell_height;
+                if let Some((cblc, cbdt)) = loader.bitmap_tables {
+                    let data = Rc::clone(&loader.data);
+                    loader.glyphs.clear();
+                    loader.parse_cblc_cbdt(&data, cblc, cbdt);
+                }
+            }
+        }
         self.texture_rows = 0;
         self.full = false;
         self.damage = Default::default();
@@ -1730,21 +1763,145 @@ mod tests {
     use super::*;
 
     #[test]
+    fn empty_bitmap_slots_do_not_alias_the_next_glyph() {
+        let mut loader = EmojiLoader {
+            glyphs: HashMap::new(), data: Rc::new(memmap2::MmapMut::map_anon(64).unwrap().make_read_only().unwrap()),
+            cmap: 0..0, bitmap_tables: None, target_size: 16, face_index: 0, has_colrv1: false,
+            colr_layers: HashMap::new(), cpal_colors: Vec::new(), fontdue_font: None,
+        };
+        for (format, bytes) in [(1, 4), (3, 2)] {
+            let mut data = [0; 64];
+            data[8 + 3 * bytes - 1] = 10;
+            loader.glyphs.clear();
+            loader.parse_index_subtable(&data, 0, format, 17, 32, 7, 8, 0);
+            assert!(!loader.glyphs.contains_key(&7));
+            assert_eq!(loader.glyphs.get(&8), Some(&(32, 17)));
+        }
+    }
+
+    #[test]
+    fn user_font_data_survives_in_place_updates() -> std::io::Result<()> {
+        let font = tempfile::NamedTempFile::new()?;
+        std::fs::write(font.path(), b"original")?;
+        let data = font_data(font.as_file(), font.path())?;
+        std::fs::write(font.path(), b"modified")?;
+        assert_eq!(&data[..], b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn vector_glyphs_keep_their_place_in_the_em_box() {
+        let slot = EmSlot { side: 8, size: 8., x: 1, baseline: 7 };
+        // A 2x1 ink area inside a 4x3 image with transparent edges.
+        let mut data = vec![0; 4 * 3 * 4];
+        data[(4 + 1) * 4..(4 + 3) * 4].fill(255);
+        let glyph = |data: &Vec<u8>| EmojiGlyph { width: 4, height: 3, data: data.clone() };
+        let ink = |g: &EmojiGlyph| g.data.chunks_exact(4).enumerate()
+            .filter(|(_, p)| p[3] != 0)
+            .map(|(i, _)| (i as u32 % g.width, i as u32 / g.width)).collect::<Vec<_>>();
+        let placed = slot.place(glyph(&data), 1, -4).unwrap();
+        assert_eq!((placed.width, placed.height), (8, 8));
+        assert_eq!(ink(&placed), [(3, 4), (4, 4)]);
+        // Only visible pixels enlarge the square, by the same amount on every side.
+        let placed = slot.place(glyph(&data), 5, -4).unwrap();
+        assert_eq!((placed.width, placed.height), (10, 10));
+        assert_eq!(ink(&placed), [(8, 5), (9, 5)]);
+        data.fill(0);
+        assert!(slot.place(glyph(&data), 1, -4).is_none());
+    }
+
+    #[test]
+    fn identical_glyph_ids_in_different_faces_use_distinct_slots() {
+        let mut atlas = EmojiAtlas::new(None);
+        let pixel = |r, b| EmojiGlyph { width: 1, height: 1, data: vec![r, 0, b, 255] };
+        let red = atlas.store((0, 8), pixel(255, 0), 8).unwrap();
+        let blue = atlas.store((1, 8), pixel(0, 255), 8).unwrap();
+        assert_ne!(red.uv_x, blue.uv_x);
+        for (face, slot, rgb) in [(0, red, [255, 0, 0]), (1, blue, [0, 0, 255])] {
+            let hit = atlas.ensure_id((face, 8), 8).unwrap();
+            assert_eq!(hit.uv_x, slot.uv_x);
+            let offset = (hit.uv_x * atlas.width as f32) as usize * 4;
+            assert_eq!(atlas.data[offset..offset + 3], rgb);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires BCON_CBDT_FONT pointing to NotoColorEmoji.ttf"]
+    fn complete_emoji_precedes_component_fallback() {
+        let path = std::env::var("BCON_CBDT_FONT").unwrap();
+        for missing in [true, false] {
+            let mut primary = EmojiLoader::load(&path, 0, 20).unwrap();
+            let id = primary.shape_grapheme("👩‍💻").unwrap();
+            if missing {
+                // Keep the component glyphs but remove the ligature bitmap.
+                primary.glyphs.remove(&id);
+            }
+            let mut atlas = EmojiAtlas::new(None);
+            atlas.loaders.push(primary);
+            atlas.candidates = vec![(path.clone(), 0)];
+            atlas.searched_system = true;
+            atlas.ensure_grapheme("🇯🇵", 20).unwrap();
+            assert_eq!(atlas.loaders.len(), 1);
+            for _ in 0..3 {
+                atlas.ensure_grapheme("👩‍💻", 20).unwrap();
+                assert_eq!(atlas.sequences["👩‍💻"], Some((usize::from(missing), id)));
+            }
+            assert_eq!(atlas.loaders.len(), 1 + usize::from(missing));
+            assert_eq!(atlas.glyphs.len(), 2);
+            atlas.full = true;
+            assert!(atlas.ensure_grapheme("👩🏽‍💻", 20).is_none());
+            assert!(!atlas.sequences.contains_key("👩🏽‍💻"));
+            assert!(atlas.recycle_if_full());
+            atlas.ensure_grapheme("👩🏽‍💻", 20).unwrap();
+            atlas.resize(16);
+            assert!(atlas.sequences.is_empty());
+            assert!(atlas.loaders.iter().all(|loader| loader.target_size == 16));
+        }
+    }
+
+    #[test]
+    #[ignore = "requires the isolated Fixture Color fontconfig setup in tests/automation/README.md"]
+    fn emoji_fallback_discovers_an_unlisted_family() {
+        let finder = crate::font::fontconfig::FontFinder::new().unwrap();
+        let font = finder.find_emoji().expect("no color font found");
+        assert_eq!(font.family, "Fixture Color");
+        let mut primary = EmojiLoader::load(&font.path, font.index, 20).unwrap();
+        let id = primary.shape_grapheme("👩‍💻").unwrap();
+        primary.glyphs.remove(&id);
+        let mut atlas = EmojiAtlas::new(None);
+        atlas.candidates.clear();
+        atlas.loaders.push(primary);
+        atlas.ensure_grapheme("🇯🇵", 20).unwrap();
+        assert!(!atlas.searched_system);
+        atlas.ensure_grapheme("👩‍💻", 20).unwrap();
+        assert!(atlas.searched_system);
+        assert_eq!(atlas.sequences["👩‍💻"], Some((1, id)));
+        assert_eq!(atlas.loaders.len(), 2);
+    }
+
+    #[test]
     #[ignore = "requires BCON_COLRV1_FONT pointing to Noto-COLRv1.ttf"]
     fn colrv1_emoji_and_sequences() {
         let loader = EmojiLoader::load(std::env::var("BCON_COLRV1_FONT").unwrap(), 0, 20).unwrap();
         assert!(loader.has_colrv1);
         for emoji in ["😀", "🇯🇵", "❤️", "👩‍💻"] {
             let id = loader.shape_grapheme(emoji).unwrap();
-            let glyph = loader.get_colr_glyph(id, 40.0).unwrap();
+            let glyph = loader.get_colr_glyph(id, 40).unwrap();
             let color_pixels = glyph.data.chunks_exact(4)
                 .filter(|p| p[3] > 128 && p[0].abs_diff(p[2]) > 60)
                 .count();
             assert!(color_pixels > 30, "{emoji}");
         }
+        let ink = |ch: char| {
+            let glyph = loader.get_colr_glyph(loader.codepoint_to_glyph_id(ch as u32).unwrap(), 40).unwrap();
+            assert_eq!((glyph.width, glyph.height), (40, 40));
+            glyph.data.chunks_exact(4).filter(|p| p[3] > 128).count()
+        };
+        // Small and large diamonds and squares differ only in size.
+        assert!(ink('🔸') * 4 < ink('🔶') && ink('◾') * 3 < ink('⬛') * 2);
 
         let mut atlas = EmojiAtlas::new(None);
-        atlas.loader = Some(loader);
+        atlas.loaders = vec![loader];
         let first = atlas.ensure_glyph('😀', 20).unwrap();
         for _ in 0..100 {
             let hit = atlas.ensure_glyph('😀', 20).unwrap();
@@ -1764,7 +1921,9 @@ mod tests {
         let mut edges = 0;
         for pixel in atlas.data.chunks_exact(4) {
             if (1..255).contains(&pixel[3]) {
-                assert_eq!(&pixel[..3], &[255, 0, 0]);
+                let a = f32::from(pixel[3]) / 255.0;
+                let red = (crate::linear_to_srgb(a) * 255.0).round() as u8;
+                assert_eq!(&pixel[..3], &[red, 0, 0]);
                 edges += 1;
             }
         }
@@ -1776,7 +1935,8 @@ mod tests {
         let mut atlas = EmojiAtlas::new(None);
         let glyph = EmojiGlyph { width: 1, height: 1, data: vec![128, 0, 0, 128] };
         atlas.add_glyph(1, glyph, 8).unwrap();
-        assert_eq!(&atlas.data[..4], &[255, 0, 0, 128]);
+        // Linear red weighted by alpha once, then sRGB encoded.
+        assert_eq!(&atlas.data[..4], &[188, 0, 0, 128]);
     }
 
     #[test]
@@ -1813,7 +1973,7 @@ mod tests {
         atlas.add_glyph(1, pixel, 18).unwrap();
         assert_eq!(atlas.data.len(), 37 * atlas.width as usize * 4);
         assert_eq!(&atlas.data[..4], &[255, 0, 0, 255]);
-        assert_eq!(atlas.damage.first.cols, 0..36);
+        assert_eq!(atlas.damage.first.cols, 0..37);
         assert_eq!(atlas.damage.first.rows, 0..37);
         atlas.invalidate();
         assert_eq!(atlas.damage.first.cols, 0..atlas.width);

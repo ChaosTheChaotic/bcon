@@ -91,10 +91,13 @@ impl Keyboard {
     /// Returns number of bytes read if data available.
     /// Returns Ok(0) if no data available.
     pub fn read(&self, buf: &mut [u8]) -> Result<usize> {
-        match nix::unistd::read(self.fd, buf) {
-            Ok(n) => Ok(n),
-            Err(nix::errno::Errno::EAGAIN) => Ok(0),
-            Err(e) => Err(anyhow!("Keyboard read error: {}", e)),
+        loop {
+            match nix::unistd::read(self.fd, buf) {
+                Ok(n) => return Ok(n),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => return Ok(0),
+                Err(e) => return Err(anyhow!("Keyboard read error: {}", e)),
+            }
         }
     }
 }
@@ -111,7 +114,7 @@ impl Drop for Keyboard {
     fn drop(&mut self) {
         restore_termios(self.fd, &self.orig_termios.clone().into(), true);
         let _ = fcntl(self.fd, FcntlArg::F_SETFL(self.orig_flags));
-        if self.fd == libc::STDIN_FILENO { STDIN_RESTORE.lock().unwrap().take(); }
+        if self.fd == libc::STDIN_FILENO { STDIN_RESTORE.lock().unwrap_or_else(|e| e.into_inner()).take(); }
         info!("Keyboard settings restored");
     }
 }
@@ -122,7 +125,7 @@ mod tests {
     use std::os::fd::AsFd;
 
     #[test]
-    fn restore_after_foreground_handoff() {
+    fn requires_pty_restore_after_foreground_handoff() {
         use std::os::unix::process::CommandExt;
         use std::process::{Command, Stdio};
 
@@ -131,7 +134,7 @@ mod tests {
         if std::env::var_os(CHILD).is_none() {
             let pty = nix::pty::openpty(None, None).unwrap();
             let mut cmd = Command::new(std::env::current_exe().unwrap());
-            cmd.args(["--exact", "input::keyboard::tests::restore_after_foreground_handoff"])
+            cmd.args(["--exact", "input::keyboard::tests::requires_pty_restore_after_foreground_handoff"])
                 .env(CHILD, "1")
                 .stdin(pty.slave);
             // SAFETY: the child only uses syscalls on its private PTY before exec.
@@ -171,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn dropping_keyboard_restores_shared_pty_settings() {
+    fn requires_pty_dropping_keyboard_restores_shared_pty_settings() {
         let pty = nix::pty::openpty(None, None).unwrap();
         let fd = pty.slave.as_raw_fd();
         let before = termios::tcgetattr(pty.slave.as_fd()).unwrap();

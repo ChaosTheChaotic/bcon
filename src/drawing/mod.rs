@@ -8,4 +8,6 @@
 //! These characters are rendered procedurally rather than from fonts
 //! to ensure exact pixel alignment and seamless transitions.
 
+pub mod box_lines;
+pub mod cell_mask;
 pub mod geometry;

@@ -102,6 +102,14 @@ pub const POWERLINE_RANGE_END: u32 = 0xE0D4;
 pub const BLOCK_ELEMENT_RANGE_START: u32 = 0x2580;
 pub const BLOCK_ELEMENT_RANGE_END: u32 = 0x259F;
 
+/// Sextants in Symbols for Legacy Computing
+pub const SEXTANT_START: u32 = 0x1FB00;
+pub const SEXTANT_END: u32 = 0x1FB3B;
+
+/// Diagonal blocks in Symbols for Legacy Computing
+pub const WEDGE_START: u32 = 0x1FB3C;
+pub const WEDGE_END: u32 = 0x1FB67;
+
 /// Box drawing characters range (U+2500 - U+257F)
 /// Light and heavy lines, corners, T-junctions, crosses
 pub const BOX_DRAWING_RANGE_START: u32 = 0x2500;
@@ -124,7 +132,9 @@ pub const fn is_powerline(cp: u32) -> bool {
 /// Check if a code point is a block element
 #[inline]
 pub const fn is_block_element(cp: u32) -> bool {
-    cp >= BLOCK_ELEMENT_RANGE_START && cp <= BLOCK_ELEMENT_RANGE_END
+    (cp >= BLOCK_ELEMENT_RANGE_START && cp <= BLOCK_ELEMENT_RANGE_END)
+        || (cp >= SEXTANT_START && cp <= SEXTANT_END)
+        || (cp >= WEDGE_START && cp <= WEDGE_END)
 }
 
 /// Check if a code point is a box drawing character

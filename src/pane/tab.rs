@@ -109,8 +109,8 @@ impl Tab {
             self.focus(new_focus);
         }
 
-        // Clear zoom if the zoomed pane was closed
-        if self.zoomed_pane == Some(closing) {
+        // A hidden pane may exit while the survivor is zoomed.
+        if self.zoomed_pane == Some(closing) || self.panes.len() == 1 {
             self.zoomed_pane = None;
         }
 
@@ -455,6 +455,12 @@ impl TabManager {
         }
     }
 
+    /// The next login reuses this manager. Leave no index into closed tabs.
+    pub fn close_all(&mut self) {
+        self.tabs.clear();
+        self.active_tab = 0;
+    }
+
     /// Add a new tab with a single pane
     pub fn new_tab(&mut self, terminal: Terminal, rect: PaneRect) -> PaneId {
         let pane_id = self.next_pane_id();
@@ -751,7 +757,20 @@ mod navigation_tests {
     use super::*;
 
     fn terminal() -> Terminal {
-        Terminal::new(40, 12).unwrap()
+        Terminal::for_test(40, 12)
+    }
+
+    #[test]
+    fn a_login_after_the_whole_session_closed_starts_from_the_first_tab() {
+        let area = PaneRect::new(0., 0., 800., 480.);
+        let mut tabs = TabManager::new(terminal(), area);
+        tabs.new_tab(terminal(), area);
+        // The service drops every tab when the shared login process is gone.
+        tabs.close_all();
+        assert!(!tabs.reap_finished(area).changed);
+        let id = tabs.new_tab(terminal(), area);
+        assert_eq!(tabs.active_tab, 0);
+        assert_eq!(tabs.active_pane_id(), id);
     }
 
     #[test]
@@ -875,6 +894,17 @@ mod navigation_tests {
         assert!(!tab.resize_divider(drag, area, 20., 16.));
         assert!(tab.toggle_zoom());
         assert!(tab.grab_divider(tab.layout.dividers[0].x, 100., 20., 16.).is_none());
+    }
+
+    #[test]
+    fn closing_the_hidden_pane_clears_zoom() {
+        let area = PaneRect::new(0., 0., 1000., 600.);
+        let mut tab = Tab::new(PaneId(0), terminal(), area);
+        tab.split(PaneId(1), terminal(), Direction::Horizontal, area);
+        tab.toggle_zoom();
+        assert_eq!(tab.zoomed_pane, Some(PaneId(1)));
+        tab.close_pane(PaneId(0), area).unwrap();
+        assert_eq!(tab.zoomed_pane, None);
     }
 
     #[test]
