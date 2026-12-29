@@ -1,40 +1,54 @@
 {
-  lib,
-  rustPlatform,
-  pkg-config,
   cmake,
-  mesa,
-  libGL,
-  libdrm,
-  libinput,
-  libxkbcommon,
-  seatd,
-  wayland,
+  coreutils,
   dbus,
-  systemd,
   fontconfig,
   freetype,
+  # fcitx5 with its addons, such as config.i18n.inputMethod.package.
+  # The bare pkgs.fcitx5 cannot load Mozc.
+  imePackage ? null,
+  lib,
+  libdrm,
   libgbm,
+  libGL,
   libglvnd,
-  bconSrc,
+  libinput,
+  libxkbcommon,
+  mesa,
+  pkg-config,
+  rustPlatform,
+  seatd,
+  shadow,
+  systemd,
+  wayland,
 }:
 
-rustPlatform.buildRustPackage rec {
+rustPlatform.buildRustPackage {
   pname = "bcon";
-  version = "1.11.0";
+  version = (lib.importTOML ../Cargo.toml).package.version;
 
-  src = bconSrc;
+  src = ../.;
 
-  cargoLock = {
-    lockFile = "${src}/Cargo.lock";
-    # Let nix fetch and git create deps in lockfile without having to add hashes for each
-    allowBuiltinFetchGit = true;
-  };
+  cargoLock.lockFile = ../Cargo.lock;
 
   postPatch = ''
-    find . -type f -name '*.rs' -exec sed -i 's|"/bin/login"|"/run/current-system/sw/bin/login"|g' {} +
-    grep -q '/run/current-system/sw/bin/login' src/terminal/pty.rs \
-      || { echo "bcon patch: login path not found in src/terminal/pty.rs" >&2; exit 1; }
+    substituteInPlace src/terminal/pty.rs src/terminal/pty/session.rs \
+      --replace-fail "/bin/login" "${lib.getExe' shadow "login"}"
+
+    substituteInPlace src/input/ime.rs \
+      --replace-fail '"/usr/local/bin:/usr/bin:/bin"' '"${
+        lib.makeBinPath (
+          lib.optional (imePackage != null) imePackage
+          ++ [
+            dbus
+            coreutils
+          ]
+        )
+      }"'
+  ''
+  + lib.optionalString (imePackage != null) ''
+    substituteInPlace src/input/start-user-ime.sh \
+      --replace-fail '/usr/share/fcitx5/addon' '${imePackage}/share/fcitx5/addon'
   '';
 
   nativeBuildInputs = [
@@ -52,7 +66,7 @@ rustPlatform.buildRustPackage rec {
     seatd
     wayland
     dbus
-    systemd # libudev
+    systemd
     fontconfig
     freetype
     libgbm
@@ -67,11 +81,15 @@ rustPlatform.buildRustPackage rec {
     "--pop-state"
   ];
 
-  # bcons tests check real DRM/GPU/TTY which arent allowed in the nix sandbox
-  doCheck = false;
+  doCheck = true;
+  cargoTestFlags = [ "--locked" ];
+  checkFlags = [
+    "--skip"
+    "requires_pty_"
+  ];
 
   meta = {
-    description = "GPU-accelerated terminal emulator for the Linux console (TTY), no X11/Wayland required";
+    description = "GPU-accelerated terminal emulator for the Linux console";
     homepage = "https://github.com/sanohiro/bcon";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

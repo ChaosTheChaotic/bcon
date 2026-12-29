@@ -13,60 +13,44 @@
       flake-utils,
     }:
     let
-      perSystem = flake-utils.lib.eachDefaultSystem (
-        system:
-        let
-          pkgs = import nixpkgs { inherit system; };
-          bconPackage = pkgs.callPackage ./nix/bcon.nix {
-            bconSrc = self;
-          };
-        in
-        {
-          packages = {
-            default = bconPackage;
-            bcon = bconPackage;
-          };
+      perSystem =
+        flake-utils.lib.eachSystem
+          [
+            "x86_64-linux"
+            "aarch64-linux"
+          ]
+          (
+            system:
+            let
+              pkgs = import nixpkgs { inherit system; };
+              bconPackage = pkgs.callPackage ./nix/bcon.nix { };
+            in
+            {
+              packages = {
+                default = bconPackage;
+                bcon = bconPackage;
+              };
 
-          devShells.default = pkgs.mkShell {
-            nativeBuildInputs = with pkgs; [
-              cargo
-              rustc
-              clippy
-              rustfmt
-              pkg-config
-              cmake
-              rustPlatform.bindgenHook
-            ];
+              checks.default = bconPackage;
 
-            buildInputs = with pkgs; [
-              mesa
-              libGL
-              libdrm
-              libinput
-              libxkbcommon
-              seatd
-              wayland
-              dbus
-              systemd # libudev
-              fontconfig
-              freetype
-              libgbm
-              libglvnd
-            ];
-
-            NIX_LDFLAGS = [
-              "--push-state"
-              "--no-as-needed"
-              "-lEGL"
-              "-lGLESv2"
-              "--pop-state"
-            ];
-          };
-        }
-      );
+              devShells.default = pkgs.mkShell {
+                inputsFrom = [ bconPackage ];
+                nativeBuildInputs = with pkgs; [
+                  cargo
+                  rustc
+                  clippy
+                  rustfmt
+                ];
+                NIX_LDFLAGS = bconPackage.NIX_LDFLAGS;
+              };
+            }
+          );
     in
     perSystem
     // {
-      nixosModules.bcon = import ./nix/bcon-module.nix;
+      nixosModules = {
+        default = import ./nix/bcon-module.nix;
+        bcon = import ./nix/bcon-module.nix;
+      };
     };
 }
