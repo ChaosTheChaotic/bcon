@@ -35,13 +35,6 @@ rustPlatform.buildRustPackage rec {
     find . -type f -name '*.rs' -exec sed -i 's|"/bin/login"|"/run/current-system/sw/bin/login"|g' {} +
     grep -q '/run/current-system/sw/bin/login' src/terminal/pty.rs \
       || { echo "bcon patch: login path not found in src/terminal/pty.rs" >&2; exit 1; }
-
-    # Shape ligatures in bold text too. Multi-codepoint clusters (combining marks,
-    # variation selectors) keep using the regular-only cluster path, so bold
-    # text with those still gets bold glyphs.
-    sed -z -E -i 's/(let mut shaped_drawn = false;[[:space:]]*if matches!\(font_style, )font::lcd_atlas::FontStyle::Regular\)([[:space:]]*\{[[:space:]]*if grapheme\.len\(\) > first_char\.len_utf8\(\))/\1font::lcd_atlas::FontStyle::Regular | font::lcd_atlas::FontStyle::Bold)\2 \&\& matches!(font_style, font::lcd_atlas::FontStyle::Regular)/' src/main.rs
-    grep -q 'FontStyle::Regular | font::lcd_atlas::FontStyle::Bold' src/main.rs \
-      || { echo "bcon patch: ligature style gate not found in src/main.rs" >&2; exit 1; }
   '';
 
   nativeBuildInputs = [
